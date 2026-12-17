@@ -56,6 +56,7 @@ def main(argv=None) -> int:
     p.add_argument("--size", default="1792x1024", choices=["1024x1024", "1792x1024", "1024x1792"])
     p.add_argument("--monthly-cap", type=float, default=DEFAULT_MONTHLY_CAP)
     p.add_argument("--run", action="store_true", help="actually call the image API and spend")
+    p.add_argument("--json", action="store_true", help="print the whole report as one machine-readable JSON object")
     a = p.parse_args(argv)
 
     shot_path = t.approved(a.shotlist, exists=True)
@@ -68,10 +69,20 @@ def main(argv=None) -> int:
         t.fail("No usable image prompts in that shot list.")
 
     spent = month_spend()
-    print(json.dumps({"mode": "preview" if not a.run else "run", "shots": len(prompts),
-                      "month_spent_usd": round(spent, 4), "monthly_cap_usd": a.monthly_cap,
-                      "api_calls": 0 if not a.run else len(prompts),
-                      "note": "Candidates only; nothing is approved or used automatically."}, indent=2))
+    report = {"mode": "preview" if not a.run else "run", "shots": len(prompts),
+              "month_spent_usd": round(spent, 4), "monthly_cap_usd": a.monthly_cap,
+              "api_calls": 0 if not a.run else len(prompts),
+              "plan": [{"shot": pr["shot"], "kind": pr["kind"],
+                        "file": safe_filename(pr["shot"], i), "prompt": pr["prompt"]}
+                       for i, pr in enumerate(prompts, 1)],
+              "note": "Candidates only; nothing is approved or used automatically."}
+    if a.json:
+        print(json.dumps(report))
+    else:
+        slim = {k: v for k, v in report.items() if k != "plan"}
+        print(json.dumps(slim, indent=2))
+        for item in report["plan"]:
+            print(f"  shot {item['shot']} ({item['kind']}) -> {item['file']}")
     if not a.run:
         return 0
     if spent >= a.monthly_cap:
