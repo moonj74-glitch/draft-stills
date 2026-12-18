@@ -67,7 +67,7 @@ def test_run_resumes_and_survives_a_failed_shot(tmp_path, home, capsys, monkeypa
 
     calls = []
 
-    def fake_api(prompt, key, size):
+    def fake_api(prompt, key, size, refs=None, model=None, quality=None):
         calls.append(prompt)
         if "Door opens" in prompt:
             raise RuntimeError("provider hiccup")
@@ -97,17 +97,18 @@ def test_reference_images_sent_as_edit_request(tmp_path, home, capsys, monkeypat
     assert [p.name for p in refs] == ["Test Song.png"]  # named match wins
     assert len(find_reference_images(refs_dir)) == 2      # no title -> all images
 
-    ctype, body = build_edit_body("a prompt", refs)
+    url, ctype, body = build_edit_body("a prompt", refs)
+    assert url.endswith("/v1/images/edits")
     assert ctype.startswith("multipart/form-data")
     assert b'name="image[]"; filename="Test Song.png"' in body and b"\x89PNG ref" in body
     assert b'name="prompt"' in body and b"a prompt" in body
 
     captured = {}
 
-    def fake_api(prompt, key, size, refs=None):
+    def fake_api(prompt, key, size, refs=None, model=None, quality=None):
         captured["prompt"] = prompt
         captured["refs"] = refs
-        return b"\x89PNG new"
+        return b"\x89PNG new", {"input_tokens": 100, "output_tokens": 2000, "total_tokens": 2100}
 
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
     monkeypatch.setattr(cli, "call_image_api", fake_api)
@@ -117,3 +118,28 @@ def test_reference_images_sent_as_edit_request(tmp_path, home, capsys, monkeypat
     assert len(captured["refs"]) == 1 and "reference image" in captured["prompt"]
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert report["saved"] == [1, 3] and report["failed"] == []
+
+
+def test_per_image_cap_stops_before_spend(tmp_path, home, capsys, monkeypatch):
+    shot = tmp_path / "Song - Shot List.json"
+    shot.write_text(json.dumps(SHOTLIST), encoding="utf-8")
+    home.mkdir(parents=True, exist_ok=True)
+    log = home / "usage.jsonl"
+    month = __import__("datetime").date.today().strftime("%Y-%m")
+    log.write_text(json.dumps({"time": f"{month}-01T10:00:00", "program": "draft-stills",
+                                "cost_usd": 19.9}) + "\n", encoding="utf-8")
+
+    calls = []
+
+    def fake_api(prompt, key, size, refs=None, model=None, quality=None):
+        calls.append(prompt)
+        return b"\x89PNG", {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+
+    monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
+    monkeypatch.setattr(cli, "call_image_api", fake_api)
+    rc = cli.main(["--shotlist", str(shot), "--output", str(tmp_path / "out"),
+                   "--run", "--monthly-cap", "20.0", "--json"])
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == 1 and calls == []  # cap would be exceeded: zero API calls made
+    assert report["failed"] and "cap" in report["failed"][0]["error"]
+    assert (tmp_path / "out" / "run-manifest.json").exists()

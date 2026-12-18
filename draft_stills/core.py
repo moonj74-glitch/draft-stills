@@ -40,8 +40,30 @@ def safe_filename(shot, index: int) -> str:
     return f"{index:03d}_{n}.png"
 
 
-def build_request_body(prompt: str, size: str = "1792x1024") -> dict:
-    return {"model": "gpt-image-1", "prompt": prompt, "size": size, "n": 1, "output_format": "png"}
+# Verified against developers.openai.com on 2026-12-18 (see README):
+# gpt-image-1 was shut down 2026-10-23; current image models are gpt-image-2 /
+# gpt-image-2.5-* . Standard size values for image models: 1024x1024, 1536x1024,
+# 1024x1536 (1792x1024 was a gpt-image-1-only size and is NOT valid now).
+DEFAULT_MODEL = "gpt-image-2"
+VALID_SIZES = ("1024x1024", "1536x1024", "1024x1536")
+DEFAULT_SIZE = "1536x1024"  # landscape, valid on all current image models
+
+# Token prices per 1M tokens. gpt-image-1 historical: $8 in / $32 out
+# (developers.openai.com, 2026-12). gpt-image-2 price: DO NOT KNOW as of
+# 2026-12-18 — costs are therefore logged from the response's usage tokens and
+# only converted to USD when a price is known; the cap uses the conservative
+# per-image estimate below.
+PRICE_PER_MTOK = {"gpt-image-1": (8.0, 32.0)}
+
+# Conservative worst-case per-image USD estimate used for the monthly cap check
+# when the model's price is unknown. Labeled ESTIMATE in the usage log.
+ESTIMATED_COST_PER_IMAGE = 0.25
+
+
+def build_request_body(prompt: str, size: str = DEFAULT_SIZE, model: str = DEFAULT_MODEL,
+                       quality: str = "medium") -> dict:
+    return {"model": model, "prompt": prompt, "size": size, "n": 1,
+            "quality": quality, "output_format": "png"}
 
 
 IMAGE_EXTS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
@@ -61,31 +83,66 @@ def find_reference_images(folder, song_title: str = None) -> list:
     return imgs
 
 
-def build_edit_body(prompt: str, refs: list, size: str = "1792x1024") -> tuple[str, bytes]:
-    """Multipart/form-data edit request: gpt-image-1 with reference images.
+EDITS_URL = "https://api.openai.com/v1/images/edits"
+GENERATIONS_URL = "https://api.openai.com/v1/images/generations"
 
-    Returns (content_type, body). Pure function - tests need no network.
+
+def build_edit_body(prompt: str, refs: list, size: str = DEFAULT_SIZE,
+                    model: str = DEFAULT_MODEL, quality: str = "medium") -> tuple[str, str, bytes]:
+    """Multipart/form-data body for POST /v1/images/edits (the edits endpoint —
+    reference images belong there, not on /v1/images/generations).
+
+    Returns (url, content_type, body). Pure function - tests need no network.
+    Per the API reference, image parts are PNG/WEBP/JPG under 50 MB each.
     """
     boundary = "----vibe-draft-stills-boundary"
     parts = []
-    for field, value in (("model", "gpt-image-1"), ("prompt", prompt),
-                         ("size", size), ("n", "1"), ("output_format", "png")):
+    for field, value in (("model", model), ("prompt", prompt), ("size", size),
+                         ("n", "1"), ("quality", quality), ("output_format", "png")):
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"\r\n\r\n{value}\r\n'.encode())
     for p in refs:
         mt = IMAGE_EXTS[p.suffix.lower()]
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="image[]"; filename="{p.name}"\r\n'
                      f'Content-Type: {mt}\r\n\r\n'.encode() + p.read_bytes() + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
-    return f"multipart/form-data; boundary={boundary}", b"".join(parts)
+    return EDITS_URL, f"multipart/form-data; boundary={boundary}", b"".join(parts)
 
 
-def parse_image_response(payload: dict) -> bytes:
-    """Extract PNG bytes from an images API response (b64_json or url)."""
+def parse_image_response(payload: dict) -> tuple[bytes, dict]:
+    """Extract PNG bytes and usage from an images API response (b64_json only).
+
+    Returns (png_bytes, usage_dict). Usage may be absent — callers must treat
+    missing usage as unknown, never as zero.
+    """
     import base64
     data = payload.get("data") or []
     if not data:
         raise ValueError("image API returned no data")
     item = data[0]
-    if item.get("b64_json"):
-        return base64.b64decode(item["b64_json"])
-    raise ValueError("image API returned a URL, not inline bytes; refusing to fetch it here")
+    if not item.get("b64_json"):
+        raise ValueError("image API returned a URL, not inline bytes; refusing to fetch it here")
+    usage = payload.get("usage") or {}
+    return base64.b64decode(item["b64_json"]), {
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+        "total_tokens": usage.get("total_tokens"),
+    }
+
+
+def cost_from_usage(model: str, usage: dict) -> float | None:
+    """USD from token usage when the model's price is known; None = DO NOT KNOW."""
+    price = PRICE_PER_MTOK.get(model)
+    if not price or not (usage.get("input_tokens") or usage.get("output_tokens")):
+        return None
+    pin, pout = price
+    return ((usage.get("input_tokens") or 0) * pin + (usage.get("output_tokens") or 0) * pout) / 1_000_000
+
+
+def estimated_image_cost(model: str) -> float:
+    """Conservative flat per-image USD estimate for the cap check.
+
+    ESTIMATE, not a quote: actual cost is computed from response usage tokens
+    when the model price is known. The cap check uses this estimate so it never
+    under-blocks a spend.
+    """
+    return ESTIMATED_COST_PER_IMAGE
