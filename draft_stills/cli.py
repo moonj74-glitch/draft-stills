@@ -90,19 +90,33 @@ def main(argv=None) -> int:
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
         t.fail(f"{KEY_ENV} is not set in this shell.")
-    out_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True, exist_ok=True)  # resume: re-running into the folder skips existing stills
+    saved, skipped, failed = [], [], []
     for i, pr in enumerate(prompts, 1):
-        png = call_image_api(pr["prompt"], key, a.size)
-        (out_dir / safe_filename(pr["shot"], i)).write_bytes(png)
+        fname = safe_filename(pr["shot"], i)
+        dest = out_dir / fname
+        if dest.exists():
+            skipped.append(pr["shot"])  # resume: don't re-spend on existing candidates
+            continue
+        try:
+            png = call_image_api(pr["prompt"], key, a.size)
+        except Exception as e:  # one bad shot must not lose the rest of the run
+            failed.append({"shot": pr["shot"], "error": str(e)})
+            print(f"shot {pr['shot']} failed: {e}", file=sys.stderr)
+            continue
+        dest.write_bytes(png)
+        saved.append(pr["shot"])
         USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(USAGE_LOG, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"time": dt.datetime.now().isoformat(timespec="seconds"),
                                  "program": "draft-stills", "item": f"shot {pr['shot']}",
                                  "model": "gpt-image-1", "cost_usd": 0.0,
                                  "note": "cost logged by provider dashboard; image call made"}) + "\n")
-        print(f"saved candidate for shot {pr['shot']}")
-    print(f"Done. {len(prompts)} candidate stills in {out_dir}. Review before any use.")
-    return 0
+    summary = {"saved": saved, "skipped_existing": skipped, "failed": failed,
+               "output": str(out_dir),
+               "note": "Candidates only; nothing is approved or used automatically."}
+    print(json.dumps(summary))  # one compact line: the machine-readable result
+    return 0 if not failed else 1
 
 
 if __name__ == "__main__":

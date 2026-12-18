@@ -55,3 +55,28 @@ def test_only_filters_shots(tmp_path, home, capsys):
     assert rc == 0
     report = json.loads(capsys.readouterr().out)
     assert [p["shot"] for p in report["plan"]] == [3]
+
+
+def test_run_resumes_and_survives_a_failed_shot(tmp_path, home, capsys, monkeypatch):
+    shot = tmp_path / "Song - Shot List.json"
+    shot.write_text(json.dumps(SHOTLIST), encoding="utf-8")
+    out = tmp_path / "stills"
+    out.mkdir()
+    (out / "001_1.png").write_bytes(b"already here")  # shot 1 already done
+
+    calls = []
+
+    def fake_api(prompt, key, size):
+        calls.append(prompt)
+        if "Door opens" in prompt:
+            raise RuntimeError("provider hiccup")
+        return b"\x89PNG new"
+
+    monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake-key")
+    monkeypatch.setattr(cli, "call_image_api", fake_api)
+    rc = cli.main(["--shotlist", str(shot), "--output", str(out), "--run", "--json"])
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])  # summary is one compact JSON line
+    assert rc == 1  # one shot failed
+    assert report["skipped_existing"] == [1]
+    assert report["failed"][0]["shot"] == 3
+    assert (out / "001_1.png").read_bytes() == b"already here"  # untouched
