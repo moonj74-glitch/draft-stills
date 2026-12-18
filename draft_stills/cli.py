@@ -14,7 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "local-tape-transcriber"))
 import transcriber as t  # approved-path rules
 
-from .core import build_request_body, image_prompts, load_shot_list, parse_image_response, safe_filename
+from .core import (build_edit_body, build_request_body, find_reference_images, image_prompts,
+                   load_shot_list, parse_image_response, safe_filename)
 
 KEY_ENV = "BACKGROUND_OPENAI_API_KEY"
 USAGE_LOG = Path(os.environ.get("CLAUDE_CREDIT_TOOLS_HOME") or Path.home() / ".claude-credit-tools") / "usage.jsonl"
@@ -39,11 +40,14 @@ def month_spend() -> float:
     return total
 
 
-def call_image_api(prompt: str, key: str, size: str) -> bytes:
-    body = json.dumps(build_request_body(prompt, size)).encode()
+def call_image_api(prompt: str, key: str, size: str, refs: list = None) -> bytes:
+    if refs:
+        ctype, body = build_edit_body(prompt, refs, size)
+    else:
+        ctype, body = "application/json", json.dumps(build_request_body(prompt, size)).encode()
     req = urllib.request.Request(
         "https://api.openai.com/v1/images/generations", data=body, method="POST",
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+        headers={"Authorization": f"Bearer {key}", "Content-Type": ctype})
     with urllib.request.urlopen(req, timeout=120) as res:
         return parse_image_response(json.loads(res.read().decode("utf-8")))
 
@@ -57,11 +61,14 @@ def main(argv=None) -> int:
     p.add_argument("--monthly-cap", type=float, default=DEFAULT_MONTHLY_CAP)
     p.add_argument("--run", action="store_true", help="actually call the image API and spend")
     p.add_argument("--json", action="store_true", help="print the whole report as one machine-readable JSON object")
+    p.add_argument("--reference", help="folder of existing storyboard images sent as reference inputs so candidates match the established look")
     a = p.parse_args(argv)
 
     shot_path = t.approved(a.shotlist, exists=True)
     out_dir = t.approved(a.output, exists=False, folder=True, allow_job=True)
-    prompts = image_prompts(load_shot_list(shot_path))
+    shot_list = load_shot_list(shot_path)
+    prompts = image_prompts(shot_list)
+    refs = find_reference_images(a.reference, shot_list.get("song_title")) if a.reference else []
     if a.only:
         wanted = {str(x) for x in a.only}
         prompts = [pr for pr in prompts if str(pr["shot"]) in wanted]
@@ -70,6 +77,7 @@ def main(argv=None) -> int:
 
     spent = month_spend()
     report = {"mode": "preview" if not a.run else "run", "shots": len(prompts),
+              "reference_images": len(refs),
               "month_spent_usd": round(spent, 4), "monthly_cap_usd": a.monthly_cap,
               "api_calls": 0 if not a.run else len(prompts),
               "plan": [{"shot": pr["shot"], "kind": pr["kind"],
@@ -98,8 +106,11 @@ def main(argv=None) -> int:
         if dest.exists():
             skipped.append(pr["shot"])  # resume: don't re-spend on existing candidates
             continue
+        prompt = pr["prompt"]
+        if refs:
+            prompt += " Match the attached reference image(s) in style, palette, framing and character design."
         try:
-            png = call_image_api(pr["prompt"], key, a.size)
+            png = call_image_api(prompt, key, a.size, refs)
         except Exception as e:  # one bad shot must not lose the rest of the run
             failed.append({"shot": pr["shot"], "error": str(e)})
             print(f"shot {pr['shot']} failed: {e}", file=sys.stderr)

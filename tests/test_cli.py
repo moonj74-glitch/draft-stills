@@ -7,6 +7,7 @@ from draft_stills import cli
 
 SHOTLIST = {
     "shot_list": {
+        "song_title": "Test Song",
         "sections": [
             {"section": "Verse 1", "shots": [
                 {"shot": 1, "kind": "still", "image_prompt": "Painted porch, 16:9"},
@@ -80,3 +81,39 @@ def test_run_resumes_and_survives_a_failed_shot(tmp_path, home, capsys, monkeypa
     assert report["skipped_existing"] == [1]
     assert report["failed"][0]["shot"] == 3
     assert (out / "001_1.png").read_bytes() == b"already here"  # untouched
+
+
+def test_reference_images_sent_as_edit_request(tmp_path, home, capsys, monkeypatch):
+    from draft_stills.core import build_edit_body, find_reference_images
+
+    refs_dir = tmp_path / "boards"
+    refs_dir.mkdir()
+    (refs_dir / "Test Song.png").write_bytes(b"\x89PNG ref")
+    (refs_dir / "other.jpg").write_bytes(b"\xff\xd8 ref2")
+    shot = tmp_path / "Song - Shot List.json"
+    shot.write_text(json.dumps(SHOTLIST), encoding="utf-8")
+
+    refs = find_reference_images(refs_dir, "Test Song")
+    assert [p.name for p in refs] == ["Test Song.png"]  # named match wins
+    assert len(find_reference_images(refs_dir)) == 2      # no title -> all images
+
+    ctype, body = build_edit_body("a prompt", refs)
+    assert ctype.startswith("multipart/form-data")
+    assert b'name="image[]"; filename="Test Song.png"' in body and b"\x89PNG ref" in body
+    assert b'name="prompt"' in body and b"a prompt" in body
+
+    captured = {}
+
+    def fake_api(prompt, key, size, refs=None):
+        captured["prompt"] = prompt
+        captured["refs"] = refs
+        return b"\x89PNG new"
+
+    monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
+    monkeypatch.setattr(cli, "call_image_api", fake_api)
+    rc = cli.main(["--shotlist", str(shot), "--output", str(tmp_path / "out"),
+                   "--reference", str(refs_dir), "--run"])
+    assert rc == 0
+    assert len(captured["refs"]) == 1 and "reference image" in captured["prompt"]
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["saved"] == [1, 3] and report["failed"] == []
