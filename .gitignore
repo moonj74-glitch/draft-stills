@@ -29,3 +29,8 @@ dist/
 *.aac
 *.wma
 run-manifest.json
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.png.*.tmp

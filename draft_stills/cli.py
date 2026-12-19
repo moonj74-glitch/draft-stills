@@ -151,7 +151,8 @@ def main(argv=None) -> int:
     prompts = image_prompts(shot_list)
     for source_index, prompt in enumerate(prompts, 1):
         prompt["source_index"] = source_index  # stable before --only filtering
-    refs = find_reference_images(a.reference, shot_list.get("song_title")) if a.reference else []
+    refs = (find_reference_images(t.approved(a.reference, exists=True, folder=True), shot_list.get("song_title"))
+            if a.reference else [])
     if a.only:
         wanted = {str(x) for x in a.only}
         prompts = [pr for pr in prompts if str(pr["shot"]) in wanted]

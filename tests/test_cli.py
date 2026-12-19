@@ -154,6 +154,15 @@ def test_run_resumes_and_failed_call_logs_unknown_then_stops(tmp_path, home, cap
     assert ledger["cap_charge_usd"] == 0.25 and ledger["unknown_actual_entries"] == 1
 
 
+def test_reference_folder_uses_shared_approved_path_boundary(tmp_path, home, monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli, "find_reference_images", lambda *args: calls.append(args))
+    with pytest.raises(ValueError):
+        cli.main(["--shotlist", str(shot_file(tmp_path)), "--output", str(tmp_path / "out"),
+                  "--reference", r"\\server\share\private", "--json"])
+    assert calls == [] and not (tmp_path / "out").exists()
+
+
 def test_reference_images_sent_as_edit_request_and_numeric_ledger(tmp_path, home, capsys, monkeypatch):
     from draft_stills.core import build_edit_body, find_reference_images
     refs_dir = tmp_path / "boards"
