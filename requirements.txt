@@ -1,0 +1,4 @@
+# Install from this repo root with the shared checkout beside this repo.
+# Private local packages; no package-index publication. Vibe Computer Code.
+-e ../local-tape-transcriber
+-e .

@@ -1,0 +1,25 @@
+# Local package metadata. Vibe Computer Code, 2026-12-18.
+# Private project: do not publish to a package index.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "draft-stills"
+version = "0.1.0"
+description = "Fail-closed candidate start-frame stills with a durable numeric spending ledger."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Private — all rights reserved; not for redistribution."}
+authors = [{name = "Jason"}]
+dependencies = ["local-tape-transcriber==0.1.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.0"]
+
+[project.scripts]
+draft-stills = "draft_stills.cli:main"
+
+[tool.setuptools]
+packages = ["draft_stills"]

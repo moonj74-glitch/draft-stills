@@ -1,0 +1,3 @@
+-r requirements.txt
+# Synthetic test dependency. Vibe Computer Code.
+pytest>=9.0

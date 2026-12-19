@@ -17,8 +17,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "local-tape-transcriber"))
-import transcriber as t  # approved-path rules
+import transcriber as t  # installed shared dependency: approved-path rules
 
 from .core import (DEFAULT_MODEL, DEFAULT_SIZE, GENERATIONS_URL, PRICE_PER_MTOK, VALID_SIZES,
                    animation_handoff, build_edit_body, build_request_body, cost_from_usage, estimated_image_cost,

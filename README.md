@@ -12,13 +12,24 @@ lip-sync shots are skipped, monthly cap checks occur before every call, referenc
 use `/v1/images/edits`, and image results are accepted only as inline bytes—not fetched
 from outside URLs.
 
-## Use
+## Install and use
+
+From this repo root, with `local-tape-transcriber` checked out beside it:
 
 ```
-py -m draft_stills --shotlist 'C:\...\Song - Shot List.json' --output 'C:\...\Draft Stills'                 # preview
-py -m draft_stills ... --model 'gpt-image-2' --quality 'high'                                             # preview flags
-py -m draft_stills ... --only 3 5 7                                                                       # selected shots
-py -m draft_stills ... --run --estimate-per-image-usd 0.25                                                 # syntax example only
+py -m pip install -r requirements.txt
+```
+
+This installs both private local packages; nothing is published to a package index.
+The shared `transcriber` module is an installed dependency, not a sibling `sys.path`
+hack. Its `LOCAL_TAPE_TRANSCRIBER_ROOT`, `LOCAL_TAPE_TRANSCRIBER_MODEL`, and
+`LOCAL_TAPE_TRANSCRIBER_FFMPEG_BIN` overrides are documented in the shared README.
+
+```
+draft-stills --shotlist 'C:\...\Song - Shot List.json' --output 'C:\...\Draft Stills'                 # preview
+draft-stills ... --model 'gpt-image-2' --quality 'high'                                             # preview flags
+draft-stills ... --only 3 5 7                                                                       # selected shots
+draft-stills ... --run --estimate-per-image-usd 0.25                                                 # syntax example only
 ```
 
 The last line is **not a price quote, an upper-bound claim, or authorization to spend**.
