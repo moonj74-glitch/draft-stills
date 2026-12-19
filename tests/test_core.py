@@ -1,11 +1,14 @@
 import base64
+import copy
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from draft_stills import core
 from draft_stills import (DEFAULT_MODEL, DEFAULT_SIZE, build_edit_body, build_request_body,
-                          cost_from_usage, image_prompts, load_shot_list, parse_image_response,
-                          safe_filename)
+                          cost_from_usage, estimated_image_cost, image_prompts, load_shot_list,
+                          parse_image_response, require_priced_model, safe_filename)
 
 SAMPLE = {
     "shot_list": {
@@ -60,6 +63,15 @@ class CoreTests(unittest.TestCase):
         self.assertAlmostEqual(cost_from_usage("gpt-image-1", usage), 8.0 + 32.0)
         self.assertIsNone(cost_from_usage("gpt-image-2", usage))  # price DO NOT KNOW -> None, not 0
 
+    def test_invalid_or_partial_usage_is_never_free(self):
+        for usage in ({}, {"input_tokens": 1}, {"output_tokens": 1},
+                      {"input_tokens": 0, "output_tokens": 0},
+                      {"input_tokens": -1, "output_tokens": 2},
+                      {"input_tokens": True, "output_tokens": 2},
+                      {"input_tokens": float("nan"), "output_tokens": 2}):
+            with self.subTest(usage=usage):
+                self.assertIsNone(cost_from_usage("gpt-image-1", usage))
+
     def test_parse_rejects_url_and_empty(self):
         with self.assertRaises(ValueError):
             parse_image_response({"data": [{"url": "https://x/y.png"}]})
@@ -69,6 +81,42 @@ class CoreTests(unittest.TestCase):
     def test_safe_filename(self):
         self.assertEqual(safe_filename("Shot 3a", 7), "007_Shot_3a.png")
         self.assertEqual(safe_filename("", 1), "001_shot.png")
+
+    def test_end_frame_prompt_is_not_silently_sent_as_start_prompt(self):
+        prompts = image_prompts(SAMPLE["shot_list"])
+        hero = next(row for row in prompts if row["shot"] == 2)
+        self.assertNotIn("Car gone", hero["prompt"])
+        self.assertTrue(hero["prompt"].startswith("Start frame for a motion shot."))
+
+    def test_animation_handoff_inventory_includes_skipped_lipsync(self):
+        sample = copy.deepcopy(SAMPLE)
+        sample["shot_list"]["sections"][0]["shots"][2]["end_frame_prompt"] = "Singer smiles"
+        sample["shot_list"]["sections"][0]["shots"][2]["motion_prompt"] = "Hold"
+        rows = core.animation_handoff(sample["shot_list"])
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[2]["shot"], 3)
+        self.assertEqual(rows[2]["end_frame_prompt"], "Singer smiles")
+        self.assertEqual(rows[2]["motion_prompt"], "Hold")
+        self.assertEqual(rows[2]["end_frame_status"], "NOT_GENERATED__ANIMATION_HANDOFF_REQUIRED")
+        self.assertNotIn(3, [row["shot"] for row in core.image_prompts(sample["shot_list"])])
+
+    def test_unknown_and_retired_models_fail_closed(self):
+        with self.assertRaisesRegex(ValueError, "DO NOT KNOW"):
+            require_priced_model("gpt-image-2")
+        with self.assertRaisesRegex(ValueError, "retired"):
+            require_priced_model("gpt-image-1")
+
+    def test_zero_price_is_rejected_before_a_call(self):
+        with mock.patch.dict(core.PRICE_PER_MTOK, {"zero-price": (0.0, 1.0)}):
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                require_priced_model("zero-price")
+
+    def test_estimate_is_explicit_numeric_reserve_not_invented_price(self):
+        self.assertIsNone(estimated_image_cost("gpt-image-2"))
+        self.assertEqual(estimated_image_cost("gpt-image-2", 0.25), 0.25)
+        for bad in (0, -1, 1e-10, float("inf"), float("nan")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                estimated_image_cost("gpt-image-2", bad)
 
 
 if __name__ == "__main__":

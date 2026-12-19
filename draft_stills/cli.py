@@ -1,25 +1,35 @@
-"""CLI for Draft Stills. Reads BACKGROUND_OPENAI_API_KEY only; never prints it.
-Preview by default (no key needed, no request); --run spends against a monthly cap.
+"""CLI for Draft Stills. Signed: Vibe Computer Code.
+
+Preview is default. Paid calls use a locked, write-ahead numeric ledger and fail
+closed on unknown prices, unknown ledger rows, or a missing explicit cap reserve.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import json
+import math
 import os
+import re
 import sys
+import tempfile
 import urllib.request
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "local-tape-transcriber"))
 import transcriber as t  # approved-path rules
 
-from .core import (DEFAULT_MODEL, DEFAULT_SIZE, GENERATIONS_URL, VALID_SIZES, build_edit_body,
-                   build_request_body, cost_from_usage, estimated_image_cost, find_reference_images,
-                   image_prompts, load_shot_list, parse_image_response, safe_filename)
+from .core import (DEFAULT_MODEL, DEFAULT_SIZE, GENERATIONS_URL, PRICE_PER_MTOK, VALID_SIZES,
+                   animation_handoff, build_edit_body, build_request_body, cost_from_usage, estimated_image_cost,
+                   find_reference_images, image_prompts, load_shot_list, parse_image_response,
+                   require_priced_model, safe_filename)
+from .ledger import (append_ledger_row, month_ledger as read_month_ledger,
+                     month_spend as ledger_month_spend, paid_ledger_lock)
 
 KEY_ENV = "BACKGROUND_OPENAI_API_KEY"
 DEFAULT_MONTHLY_CAP = 20.0
+ESTIMATE_BASIS = "EXPLICIT_USER_CAP_RESERVE__NOT_PROVIDER_QUOTE__UPPER_BOUND_NOT_PROVEN"
 
 
 def usage_log() -> Path:
@@ -27,28 +37,11 @@ def usage_log() -> Path:
 
 
 def month_spend() -> float:
-    month = dt.date.today().strftime("%Y-%m")
-    log = usage_log()
-    if not log.exists():
-        return 0.0
-    total = 0.0
-    for line in log.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if str(row.get("time", "")).startswith(month) and row.get("program") == "draft-stills":
-            total += float(row.get("cost_usd", 0) or 0)
-    return total
+    return ledger_month_spend(usage_log())
 
 
 def call_image_api(prompt: str, key: str, size: str, refs: list = None,
                    model: str = DEFAULT_MODEL, quality: str = "medium") -> tuple[bytes, dict]:
-    """POST to /v1/images/edits when reference images are given (multipart),
-    else /v1/images/generations (JSON). Returns (png_bytes, usage_dict)."""
     if refs:
         url, ctype, body = build_edit_body(prompt, refs, size, model, quality)
     else:
@@ -60,26 +53,105 @@ def call_image_api(prompt: str, key: str, size: str, refs: list = None,
         return parse_image_response(json.loads(res.read().decode("utf-8")))
 
 
+def _safe_error(exc: Exception, key: str) -> str:
+    text = str(exc) or type(exc).__name__
+    if key:
+        text = text.replace(key, "[REDACTED]")
+    return text[:1000]
+
+
+def _append_call_row(*, intent_id: str, shot: object, model: str, size: str, quality: str,
+                     usage: dict, reserve: float, actual: float | None, cap_charge: float,
+                     refs: list, event: str, estimate_exceeded: bool = False,
+                     error_type: str | None = None) -> None:
+    known = actual is not None
+    pin, pout = PRICE_PER_MTOK.get(model, (None, None))
+    append_ledger_row(usage_log(), {
+        "time": dt.datetime.now().isoformat(timespec="seconds"),
+        "program": "draft-stills", "item": f"shot {shot}", "event": event,
+        "intent_id": intent_id, "model": model, "size": size, "quality": quality,
+        "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+        "total_tokens": usage.get("total_tokens"),
+        "input_price_per_mtok": pin, "output_price_per_mtok": pout,
+        "cost_usd": actual if known else None,
+        "estimated_cost_usd": reserve, "cap_charge_usd": cap_charge,
+        "cost_status": ("pending__call_intent" if event == "image_call_intent" else
+                        "actual__price_known" if known else "unknown_actual__reserve_only"),
+        "cost_basis": ("WRITE-AHEAD RESERVE; completion required" if event == "image_call_intent" else
+                       "usage tokens x recorded model price" if known else
+                       "ACTUAL COST DO NOT KNOW; numeric reserve charged; reconciliation required"),
+        "estimate_exceeded": bool(estimate_exceeded), "error_type": error_type,
+        "endpoint": "images/edits" if refs else "images/generations",
+    })
+
+
+def _exclusive_bytes(path: Path, data: bytes) -> None:
+    """Publish complete bytes by atomic hard link; never expose a partial destination."""
+    descriptor, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temp, path)  # fails rather than replacing an existing destination
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _filename(prompt: dict) -> str:
+    return safe_filename(prompt["shot"], prompt["source_index"])
+
+
+def _existing_candidate(out_dir: Path, prompt: dict) -> tuple[Path | None, str | None]:
+    """Find safe stable/legacy names; ambiguity stops rather than misattributes or re-pays."""
+    planned = out_dir / _filename(prompt)
+    if planned.exists():
+        return planned, None
+    safe = safe_filename(prompt["shot"], 0)
+    stem = safe.split("_", 1)[1][:-4]
+    # A kill can leave a complete temp before the hard link. Never ignore it and
+    # pay again; preserve it for manual comparison/recovery.
+    temp_pattern = re.compile(r"^\d+_" + re.escape(stem) + r"\.png\..+\.tmp$", re.IGNORECASE)
+    temps = sorted(path for path in out_dir.iterdir() if path.is_file() and temp_pattern.match(path.name))
+    if temps:
+        return temps[0], f"interrupted image temp exists for shot {prompt['shot']}: {temps[0].name}; manual review required"
+    pattern = re.compile(r"^\d+_" + re.escape(stem) + r"\.png$", re.IGNORECASE)
+    hits = sorted(path for path in out_dir.iterdir() if path.is_file() and pattern.match(path.name))
+    if len(hits) > 1:
+        return hits[0], f"multiple existing candidates for shot {prompt['shot']}; manual review required"
+    # Exact stable names returned above resume automatically. Any fuzzy legacy
+    # hit needs human identity review: sanitized stems and mixed JSON types can
+    # collide, so auto-skipping could misattribute one shot as another.
+    if hits:
+        return hits[0], f"possible sanitized-stem collision or shifted legacy filename for shot {prompt['shot']!r}; manual review required"
+    return None, None
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="draft-stills", description=__doc__)
-    p.add_argument("--shotlist", required=True, help="Shot List Maker JSON")
+    p.add_argument("--shotlist", required=True)
     p.add_argument("--output", required=True, help="NEW output folder for candidate stills")
     p.add_argument("--only", nargs="*", help="only these shot numbers")
-    p.add_argument("--size", default=DEFAULT_SIZE, choices=list(VALID_SIZES),
-                   help="standard image-model sizes (1792x1024 was gpt-image-1-only and is invalid now)")
-    p.add_argument("--model", default=DEFAULT_MODEL,
-                   help=f"image model (gpt-image-1 was shut down 2026-10-23; default {DEFAULT_MODEL})")
+    p.add_argument("--size", default=DEFAULT_SIZE, choices=list(VALID_SIZES))
+    p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--quality", default="medium", choices=["low", "medium", "high", "auto"])
     p.add_argument("--monthly-cap", type=float, default=DEFAULT_MONTHLY_CAP)
-    p.add_argument("--run", action="store_true", help="actually call the image API and spend")
-    p.add_argument("--json", action="store_true", help="print the whole report as one machine-readable JSON object")
-    p.add_argument("--reference", help="folder of existing storyboard images sent as reference inputs so candidates match the established look")
+    p.add_argument("--estimate-per-image-usd", type=float, default=None,
+                   help="Jason's explicit numeric cap reserve per image; required for --run")
+    p.add_argument("--run", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--reference", help="folder of existing storyboard reference images")
     a = p.parse_args(argv)
+    if not math.isfinite(a.monthly_cap) or a.monthly_cap <= 0:
+        t.fail("--monthly-cap must be a finite positive number")
 
     shot_path = t.approved(a.shotlist, exists=True)
     out_dir = t.approved(a.output, exists=False, folder=True, allow_job=True)
     shot_list = load_shot_list(shot_path)
     prompts = image_prompts(shot_list)
+    for source_index, prompt in enumerate(prompts, 1):
+        prompt["source_index"] = source_index  # stable before --only filtering
     refs = find_reference_images(a.reference, shot_list.get("song_title")) if a.reference else []
     if a.only:
         wanted = {str(x) for x in a.only}
@@ -87,82 +159,204 @@ def main(argv=None) -> int:
     if not prompts:
         t.fail("No usable image prompts in that shot list.")
 
-    spent = month_spend()
-    report = {"mode": "preview" if not a.run else "run", "shots": len(prompts),
-              "reference_images": len(refs),
-              "month_spent_usd": round(spent, 4), "monthly_cap_usd": a.monthly_cap,
-              "api_calls": 0 if not a.run else len(prompts),
-              "plan": [{"shot": pr["shot"], "kind": pr["kind"],
-                        "file": safe_filename(pr["shot"], i), "prompt": pr["prompt"]}
-                       for i, pr in enumerate(prompts, 1)],
-              "note": "Candidates only; nothing is approved or used automatically."}
+    reserve = estimated_image_cost(a.model, a.estimate_per_image_usd)
+    ledger = read_month_ledger(usage_log())
+    report = {
+        "mode": "preview" if not a.run else "run", "shots": len(prompts),
+        "reference_images": len(refs), "api_calls": 0,
+        "planned_api_calls": len(prompts) if a.run else 0,
+        "month_spent_usd": (ledger["actual_spend_usd"] if not (ledger["unknown_actual_entries"]
+                             or ledger["prior_unknown_actual_entries"]) else None),
+        "month_verified_actual_usd": ledger["actual_spend_usd"],
+        "month_prior_unresolved_entries": ledger["prior_unresolved_entries"],
+        "month_prior_unresolved_cap_charge_usd": ledger["prior_unresolved_cap_charge_usd"],
+        "month_estimated_usd": ledger["estimated_spend_usd"],
+        "month_cap_charge_usd": ledger["cap_charge_usd"], "monthly_cap_usd": a.monthly_cap,
+        "ledger_status": ledger["status"],
+        "ledger_unknown_cap_entries": ledger["unknown_cap_entries"],
+        "ledger_unknown_actual_entries": ledger["unknown_actual_entries"],
+        "ledger_unreadable_entries": ledger["unreadable_entries"],
+        "estimated_cost_per_image_usd": reserve,
+        "planned_estimated_spend_usd": reserve * len(prompts) if reserve is not None else None,
+        "estimate_basis": ESTIMATE_BASIS if reserve is not None else "DO_NOT_KNOW__NO_NUMERIC_RESERVE_SUPPLIED",
+        "plan": [{"shot": pr["shot"], "kind": pr["kind"], "file": _filename(pr),
+                  "prompt": pr["prompt"], "end_frame_prompt": pr["end_frame_prompt"],
+                  "motion_prompt": pr["motion_prompt"], "end_frame_status": pr["end_frame_status"]}
+                 for pr in prompts],
+        "animation_handoff": animation_handoff(shot_list),
+        "animation_handoff_note": "START FRAMES ONLY; end frames are not generated or sent; later animation approval required.",
+        "note": "Candidates only; nothing is approved or used automatically.",
+    }
     if a.json:
         print(json.dumps(report))
     else:
-        slim = {k: v for k, v in report.items() if k != "plan"}
-        print(json.dumps(slim, indent=2))
+        print(json.dumps({k: v for k, v in report.items() if k != "plan"}, indent=2))
         for item in report["plan"]:
             print(f"  shot {item['shot']} ({item['kind']}) -> {item['file']}")
     if not a.run:
         return 0
-    if spent >= a.monthly_cap:
-        t.fail(f"Monthly cap ${a.monthly_cap:.2f} already reached (${spent:.2f} spent).")
+
+    # Initial gates create no output folder and make no provider call.
+    if ledger["status"] != "ok":
+        t.fail(f"PAID RUN BLOCKED: ledger reconciliation required ({ledger}); no API call was made")
+    try:
+        require_priced_model(a.model)
+    except ValueError as exc:
+        t.fail(str(exc))
+    if reserve is None:
+        t.fail("PAID RUN BLOCKED: --estimate-per-image-usd is required; no API call was made")
+    if ledger["cap_charge_usd"] >= a.monthly_cap:
+        t.fail(f"Monthly cap ${a.monthly_cap:.2f} already reached (${ledger['cap_charge_usd']:.2f} charged).")
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
         t.fail(f"{KEY_ENV} is not set in this shell.")
-    out_dir.mkdir(parents=True, exist_ok=True)  # resume: re-running into the folder skips existing stills
-    manifest_path = out_dir / "run-manifest.json"
-    est = estimated_image_cost(a.model)
-    saved, skipped, failed = [], [], []
-    for i, pr in enumerate(prompts, 1):
-        fname = safe_filename(pr["shot"], i)
-        dest = out_dir / fname
-        if dest.exists():
-            skipped.append(pr["shot"])  # resume: don't re-spend on existing candidates
-            continue
-        # per-image cap check: stop BEFORE the call if this image would pass the cap
-        if spent + est > a.monthly_cap:
-            failed.append({"shot": pr["shot"],
-                           "error": f"monthly cap ${a.monthly_cap:.2f} would be exceeded "
-                                    f"(${spent:.4f} spent + ~${est:.2f} estimate); stopping before this image"})
-            print(f"cap reached before shot {pr['shot']}; stopping", file=sys.stderr)
-            break
-        prompt = pr["prompt"]
-        if refs:
-            prompt += " Match the attached reference image(s) in style, palette, framing and character design."
-        try:
-            png, usage = call_image_api(prompt, key, a.size, refs, a.model, a.quality)
-        except Exception as e:  # one bad shot must not lose the rest of the run
-            failed.append({"shot": pr["shot"], "error": str(e)})
-            print(f"shot {pr['shot']} failed: {e}", file=sys.stderr)
-            continue
-        dest.write_bytes(png)
-        saved.append(pr["shot"])
-        cost = cost_from_usage(a.model, usage)  # None = price unknown for this model
-        spent += cost if cost is not None else est
-        log = usage_log()
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with open(log, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"time": dt.datetime.now().isoformat(timespec="seconds"),
-                                 "program": "draft-stills", "item": f"shot {pr['shot']}",
-                                 "model": a.model, "size": a.size,
-                                 "input_tokens": usage.get("input_tokens"),
-                                 "output_tokens": usage.get("output_tokens"),
-                                 "cost_usd": round(cost, 6) if cost is not None else None,
-                                 "cost_basis": "usage tokens x model price" if cost is not None else
-                                               f"ESTIMATE ${est:.2f} (model price DO NOT KNOW; tokens logged)",
-                                 "endpoint": "images/edits" if refs else "images/generations"}) + "\n")
-    manifest = {"generated": dt.datetime.now().isoformat(timespec="seconds"), "model": a.model,
-                "size": a.size, "quality": a.quality, "shotlist": str(shot_path),
-                "reference_images": len(refs), "monthly_cap_usd": a.monthly_cap,
-                "generated_files": [safe_filename(pr["shot"], i) for i, pr in enumerate(prompts, 1)
-                                    if pr["shot"] in saved],
-                "saved": saved, "skipped_existing": skipped, "failed": failed,
-                "note": "Candidates only; nothing is approved or used automatically."}
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    summary = {**manifest, "output": str(out_dir)}
-    print(json.dumps(summary))  # one compact line: the machine-readable result
-    return 0 if not failed else 1
+
+    with paid_ledger_lock(usage_log()):
+        # Re-read after acquiring the lock; another draft-stills run may have appended.
+        ledger = read_month_ledger(usage_log())
+        if ledger["status"] != "ok" or ledger["cap_charge_usd"] >= a.monthly_cap:
+            t.fail(f"PAID RUN BLOCKED after ledger lock: {ledger}; no API call was made")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = out_dir / "run-manifest.json"
+        opening_cap = ledger["cap_charge_usd"]
+        spent = opening_cap
+        run_actual = 0.0
+        run_estimated = 0.0
+        run_cap_charge = 0.0
+        api_calls = 0
+        unpriced_api_calls = 0
+        completion_failures = 0
+        saved, skipped, failed = [], [], []
+
+        for pr in prompts:
+            existing, asset_error = _existing_candidate(out_dir, pr)
+            if asset_error:
+                failed.append({"shot": pr["shot"], "error": asset_error})
+                break
+            if existing is not None:
+                skipped.append(pr["shot"])
+                continue
+            dest = out_dir / _filename(pr)
+            current = read_month_ledger(usage_log())
+            if current["status"] != "ok":
+                failed.append({"shot": pr["shot"], "error": "ledger reconciliation required; no call made"})
+                break
+            spent = current["cap_charge_usd"]
+            if spent + reserve > a.monthly_cap:
+                failed.append({"shot": pr["shot"], "error": (
+                    f"monthly cap ${a.monthly_cap:.2f} would be exceeded "
+                    f"(${spent:.6f} charged + ${reserve:.6f} reserve); no call made")})
+                break
+
+            intent_id = uuid.uuid4().hex
+            try:
+                _append_call_row(
+                    intent_id=intent_id, shot=pr["shot"], model=a.model, size=a.size,
+                    quality=a.quality, usage={}, reserve=reserve, actual=None,
+                    cap_charge=reserve, refs=refs, event="image_call_intent",
+                )
+            except (OSError, ValueError) as exc:
+                failed.append({"shot": pr["shot"], "intent_id": intent_id,
+                               "error": f"could not fsync call intent; no API call: {_safe_error(exc, key)}"})
+                break
+
+            api_calls += 1
+            run_estimated += reserve
+            prompt = pr["prompt"]
+            if refs:
+                prompt += " Match the attached reference image(s) in style, palette, framing and character design."
+            try:
+                png, usage = call_image_api(prompt, key, a.size, refs, a.model, a.quality)
+            except Exception as exc:
+                unpriced_api_calls += 1
+                run_cap_charge += reserve
+                spent += reserve
+                completion_error = None
+                try:
+                    _append_call_row(
+                        intent_id=intent_id, shot=pr["shot"], model=a.model, size=a.size,
+                        quality=a.quality, usage={}, reserve=reserve, actual=None,
+                        cap_charge=reserve, refs=refs, event="image_call_failed",
+                        error_type=type(exc).__name__,
+                    )
+                except (OSError, ValueError) as ledger_exc:
+                    completion_failures += 1
+                    completion_error = _safe_error(ledger_exc, key)
+                message = _safe_error(exc, key)
+                failed.append({"shot": pr["shot"], "intent_id": intent_id,
+                               "error": message + "; actual cost unknown; stopping" +
+                                         (f"; completion append failed: {completion_error}" if completion_error else "")})
+                break
+
+            actual = cost_from_usage(a.model, usage)
+            estimate_exceeded = actual is not None and actual > reserve
+            cap_charge = max(reserve, actual) if actual is not None else reserve
+            if actual is not None:
+                run_actual += actual
+            else:
+                unpriced_api_calls += 1
+            run_cap_charge += cap_charge
+            spent += cap_charge
+            output_error = None
+            try:
+                _exclusive_bytes(dest, png)
+            except OSError as exc:
+                output_error = _safe_error(exc, key)
+            if not output_error:
+                saved.append(pr["shot"])
+
+            completion_error = None
+            try:
+                _append_call_row(
+                    intent_id=intent_id, shot=pr["shot"], model=a.model, size=a.size,
+                    quality=a.quality, usage=usage, reserve=reserve, actual=actual,
+                    cap_charge=cap_charge, refs=refs,
+                    event="image_generated_output_failed" if output_error else "image_generated",
+                    estimate_exceeded=estimate_exceeded,
+                    error_type="OSError" if output_error else None,
+                )
+            except (OSError, ValueError) as ledger_exc:
+                completion_failures += 1
+                completion_error = _safe_error(ledger_exc, key)
+
+            if output_error or completion_error or actual is None or estimate_exceeded:
+                reasons = []
+                if output_error:
+                    reasons.append(output_error)
+                if completion_error:
+                    reasons.append("completion append failed: " + completion_error)
+                if actual is None:
+                    reasons.append("actual cost DO NOT KNOW from model price/usage")
+                if estimate_exceeded:
+                    reasons.append(f"actual cost ${actual:.6f} exceeded reserve ${reserve:.6f}; actual charged")
+                failed.append({"shot": pr["shot"], "intent_id": intent_id, "error": "; ".join(reasons) + "; stopping"})
+                break
+
+        closing = read_month_ledger(usage_log())
+        manifest = {
+            "generated": dt.datetime.now().isoformat(timespec="seconds"), "model": a.model,
+            "size": a.size, "quality": a.quality, "shotlist": str(shot_path),
+            "reference_images": len(refs), "monthly_cap_usd": a.monthly_cap,
+            "api_calls": api_calls, "unpriced_api_calls": unpriced_api_calls,
+            "ledger_completion_failures": completion_failures,
+            "actual_spend_usd": run_actual if not (unpriced_api_calls or completion_failures) else None,
+            "verified_actual_spend_usd": run_actual,
+            "estimated_spend_usd": run_estimated,
+            "cap_charge_usd": run_cap_charge, "estimated_cost_per_image_usd": reserve,
+            "estimate_basis": ESTIMATE_BASIS,
+            "month_opening_cap_charge_usd": opening_cap,
+            "month_closing_cap_charge_usd": closing["cap_charge_usd"] if not closing["unknown_cap_entries"] else None,
+            "month_closing_known_cap_charge_usd": closing["cap_charge_usd"],
+            "ledger_status_after": closing["status"],
+            "generated_files": [_filename(pr) for pr in prompts if pr["shot"] in saved],
+            "saved": saved, "skipped_existing": skipped, "failed": failed,
+            "animation_handoff": animation_handoff(shot_list),
+            "animation_handoff_note": "START FRAMES ONLY; end frames are not generated or sent; later animation approval required.",
+            "note": "Candidates only; nothing is approved or used automatically.",
+        }
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        print(json.dumps({**manifest, "output": str(out_dir)}))
+        return 0 if not failed else 1
 
 
 if __name__ == "__main__":

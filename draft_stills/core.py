@@ -1,12 +1,14 @@
 """Draft Stills — turn a Shot List Maker JSON's image prompts into candidate stills via
 the OpenAI image API (BACKGROUND_OPENAI_API_KEY only). Preview by default; --run spends.
 Nothing is auto-approved: every image lands in a NEW output folder as a candidate.
+Author: Vibe Computer Code.
 
 Pure helpers live here so tests need no network and no key.
 """
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -18,8 +20,37 @@ def load_shot_list(path: Path) -> dict:
     return data.get("shot_list", data)
 
 
+END_FRAME_HANDOFF_REQUIRED = "NOT_GENERATED__ANIMATION_HANDOFF_REQUIRED"
+END_FRAME_NOT_APPLICABLE = "NOT_APPLICABLE__NO_END_FRAME_PROMPT"
+
+
+def end_frame_handoff(shot: dict) -> dict:
+    """Preserve end-frame ownership without generating or sending an end frame."""
+    end_prompt = shot.get("end_frame_prompt") or ""
+    return {
+        "end_frame_prompt": end_prompt,
+        "motion_prompt": shot.get("motion_prompt") or "",
+        "end_frame_status": (END_FRAME_HANDOFF_REQUIRED if str(end_prompt).strip()
+                             else END_FRAME_NOT_APPLICABLE),
+    }
+
+
+def animation_handoff(shot_list: dict) -> list[dict]:
+    """Inventory every shot, including skipped/lip-sync shots, for later animation."""
+    rows = []
+    for sec in shot_list.get("sections", []):
+        for shot in sec.get("shots", []):
+            rows.append({"shot": shot.get("shot"), "kind": shot.get("kind", "still"),
+                         **end_frame_handoff(shot)})
+    return rows
+
+
 def image_prompts(shot_list: dict) -> list[dict]:
-    """Collect ready-to-use image prompts: (shot, kind, prompt). Skips hero end-frames and lip-sync lines."""
+    """Collect start-frame prompts plus handoff metadata; never generate end frames.
+
+    Lip-sync lines are skipped because they need a face reference, not a fresh
+    generation. Their end/motion metadata remains available via animation_handoff.
+    """
     out = []
     for sec in shot_list.get("sections", []):
         for s in sec.get("shots", []):
@@ -31,7 +62,8 @@ def image_prompts(shot_list: dict) -> list[dict]:
                 prompt = f"Start frame for a motion shot. {prompt}"
             if kind == "lip_sync":
                 continue  # needs a face reference, not a fresh generation
-            out.append({"shot": s.get("shot"), "kind": kind, "prompt": prompt})
+            out.append({"shot": s.get("shot"), "kind": kind, "prompt": prompt,
+                        **end_frame_handoff(s)})
     return out
 
 
@@ -49,15 +81,28 @@ VALID_SIZES = ("1024x1024", "1536x1024", "1024x1536")
 DEFAULT_SIZE = "1536x1024"  # landscape, valid on all current image models
 
 # Token prices per 1M tokens. gpt-image-1 historical: $8 in / $32 out
-# (developers.openai.com, 2026-12). gpt-image-2 price: DO NOT KNOW as of
-# 2026-12-18 — costs are therefore logged from the response's usage tokens and
-# only converted to USD when a price is known; the cap uses the conservative
-# per-image estimate below.
+# (developers.openai.com, 2026-12), but that model is retired and may not be run.
+# gpt-image-2 price: DO NOT KNOW as of 2026-12-18. Paid calls fail closed until
+# a verified numeric price is added; an assumed $0.25 is NOT an upper bound.
 PRICE_PER_MTOK = {"gpt-image-1": (8.0, 32.0)}
+RETIRED_MODELS = {"gpt-image-1"}
+MIN_TRACKABLE_USD = 1e-9  # engineering floor, not a price; avoids float underflow at cap totals
 
-# Conservative worst-case per-image USD estimate used for the monthly cap check
-# when the model's price is unknown. Labeled ESTIMATE in the usage log.
-ESTIMATED_COST_PER_IMAGE = 0.25
+
+def require_priced_model(model: str) -> tuple[float, float]:
+    """Return verified input/output prices or refuse the paid run before any call."""
+    if model in RETIRED_MODELS:
+        raise ValueError(f"PAID RUN BLOCKED: {model} is retired; no API call was made")
+    price = PRICE_PER_MTOK.get(model)
+    if price is None:
+        raise ValueError(
+            f"PAID RUN BLOCKED: verified numeric token price for {model} is DO NOT KNOW; "
+            "no API call was made. Add an officially verified price and obtain Jason's approval first"
+        )
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or not math.isfinite(value) or value <= 0 for value in price):
+        raise ValueError(f"PAID RUN BLOCKED: {model} has an invalid non-positive/non-finite price; no API call was made")
+    return price
 
 
 def build_request_body(prompt: str, size: str = DEFAULT_SIZE, model: str = DEFAULT_MODEL,
@@ -130,19 +175,43 @@ def parse_image_response(payload: dict) -> tuple[bytes, dict]:
 
 
 def cost_from_usage(model: str, usage: dict) -> float | None:
-    """USD from token usage when the model's price is known; None = DO NOT KNOW."""
+    """USD from complete valid usage and a known price; None = DO NOT KNOW.
+
+    Missing, partial, zero, negative, boolean, non-numeric, or non-finite token
+    data is never converted into a free image.
+    """
     price = PRICE_PER_MTOK.get(model)
-    if not price or not (usage.get("input_tokens") or usage.get("output_tokens")):
+    if not price:
+        return None
+    values = []
+    for key in ("input_tokens", "output_tokens"):
+        value = usage.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        value = float(value)
+        if not math.isfinite(value) or value < 0:
+            return None
+        values.append(value)
+    if not any(values):
         return None
     pin, pout = price
-    return ((usage.get("input_tokens") or 0) * pin + (usage.get("output_tokens") or 0) * pout) / 1_000_000
+    result = (values[0] * pin + values[1] * pout) / 1_000_000
+    return result if math.isfinite(result) and result >= MIN_TRACKABLE_USD else None
 
 
-def estimated_image_cost(model: str) -> float:
-    """Conservative flat per-image USD estimate for the cap check.
+def estimated_image_cost(model: str, reserve_usd: float | None = None) -> float | None:
+    """Return Jason's explicit numeric cap reserve, never an invented price.
 
-    ESTIMATE, not a quote: actual cost is computed from response usage tokens
-    when the model price is known. The cap check uses this estimate so it never
-    under-blocks a spend.
+    The reserve is durable in the ledger and is not represented as a provider
+    quote or a proven upper bound. If actual cost exceeds it, the actual numeric
+    cost becomes the cap charge and the run stops before another call.
     """
-    return ESTIMATED_COST_PER_IMAGE
+    del model  # retained in the signature for compatibility; no price is inferred
+    if reserve_usd is None:
+        return None
+    if isinstance(reserve_usd, bool) or not isinstance(reserve_usd, (int, float)):
+        raise ValueError("--estimate-per-image-usd must be a finite positive number")
+    reserve = float(reserve_usd)
+    if not math.isfinite(reserve) or reserve < MIN_TRACKABLE_USD:
+        raise ValueError(f"--estimate-per-image-usd must be finite and at least {MIN_TRACKABLE_USD}")
+    return reserve

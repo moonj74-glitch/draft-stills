@@ -1,28 +1,133 @@
 # Draft Stills
 
-Turns a Shot List Maker JSON's image prompts into **candidate** still images using the
-OpenAI image API (`BACKGROUND_OPENAI_API_KEY` only — never `OPENAI_API_KEY`, never printed,
-never written to a file). Preview is the default and needs no key; `--run` spends money.
+Signed: **Vibe Computer Code**, the coding seat on Jason Moon's PC.
 
-Safeguards per the Dec 15 plan: candidates only (never auto-approved), new output folder
-each run, monthly cap (`--monthly-cap`, default $20), lip-sync shots skipped (they need a face
-reference), hero shots get a start-frame-only prompt, no real likeness generated unless the
-prompt says so.
+Turns a Shot List Maker JSON's `image_prompt` values into **candidate start-frame**
+stills using the OpenAI image API (`BACKGROUND_OPENAI_API_KEY` only — never
+`OPENAI_API_KEY`, never printed, never written to a file). Preview is the default and
+needs no key; `--run` spends money and also requires Jason's explicit separate yes.
+
+Safeguards: candidates only (never auto-approved), existing candidate files are skipped,
+lip-sync shots are skipped, monthly cap checks occur before every call, reference images
+use `/v1/images/edits`, and image results are accepted only as inline bytes—not fetched
+from outside URLs.
 
 ## Use
 
 ```
-py -m draft_stills --shotlist 'C:\...\Song - Shot List.json' --output 'C:\...\Draft Stills'            # preview
-py -m draft_stills --shotlist 'C:\...\Song - Shot List.json' --output 'C:\...\Draft Stills' --run      # spend
-py -m draft_stills ... --only 3 5 7    # selected shots only
+py -m draft_stills --shotlist 'C:\...\Song - Shot List.json' --output 'C:\...\Draft Stills'                 # preview
+py -m draft_stills ... --model 'gpt-image-2' --quality 'high'                                             # preview flags
+py -m draft_stills ... --only 3 5 7                                                                       # selected shots
+py -m draft_stills ... --run --estimate-per-image-usd 0.25                                                 # syntax example only
 ```
 
-Paths must be absolute local paths on `C:\` outside OneDrive; output folder must be new.
+The last line is **not a price quote, an upper-bound claim, or authorization to spend**.
+A real paid command needs Jason's approved numeric reserve in place of the example value,
+a verified model price, a reconciled ledger, and his explicit yes for that exact run.
+
+Paths must be absolute local paths on `C:\` outside OneDrive. New output folders are the
+normal route; resume mode skips existing candidate images.
+
+## Model, quality, size, and cap flags
+
+| Flag | Current behavior |
+|---|---|
+| `--model` | Default `gpt-image-2`. The value is sent to the API. A paid call is refused if the model is retired or its numeric token price is not present and verified in `draft_stills/core.py`. |
+| `--quality` | `low`, `medium`, `high`, or `auto`; default `medium`. Sent in both generation and edit requests. |
+| `--size` | `1024x1024`, `1536x1024` (default), or `1024x1536`. |
+| `--estimate-per-image-usd` | Jason's explicit positive numeric cap reserve per image. Required for `--run`; optional in preview. It is not a provider quote or proven upper bound. |
+| `--monthly-cap` | Default `$20`. The durable numeric cap charge plus the next image's reserve must not exceed it. |
+| `--reference` | Existing storyboard images sent as multipart reference inputs to `/v1/images/edits`. |
+
+## `end_frame_prompt` — explicit animation handoff, not silent loss
+
+Draft-stills generates **start-frame candidates only**. It does not send
+`end_frame_prompt` to the image API and does not generate an end frame; a second image
+would be another spend requiring its own estimate and Jason's approval.
+
+The value is not silently discarded by the pipeline. `C:\Users\jason\api-programs\pipeline-bridges\pipeline_bridges\timeline.py`
+copies each shot's `end_frame_prompt` and `motion_prompt` into `animation_timeline.json`
+at `shots[].end_frame_prompt` and `shots[].motion_prompt` for the later animation handoff.
+Until that separately approved handoff creates an end frame, `shots[].end_frame_status` is
+**`NOT_GENERATED__ANIMATION_HANDOFF_REQUIRED`**. Draft-stills' own preview plan rows carry
+`end_frame_prompt`, `motion_prompt`, and `end_frame_status` alongside the start-frame prompt.
+A top-level `animation_handoff` inventory in both preview output and `run-manifest.json` covers
+**every shot**, including skipped and lip-sync shots. Only the start-frame `image_prompt` is sent
+to the image API; end/motion values are metadata for a later, separately approved animation step.
+Pipeline-bridges verifies these inventories against the current shotlist and fails closed on missing
+or stale handoff data.
+
+## Durable spending ledger and fail-closed gates
+
+The append-only JSONL ledger defaults to
+`C:\Users\jason\.claude-credit-tools\usage.jsonl` (or `usage.jsonl` under
+`CLAUDE_CREDIT_TOOLS_HOME` when that override is set). Earlier rows are never rewritten
+to make a cap pass. New draft-stills rows carry separate numeric fields:
+
+- `cost_usd`: verified actual cost, or `null` when actual cost is **DO NOT KNOW**;
+  report-level actual totals are also `null` when unknown entries exist, while a separate
+  `verified_actual_spend_usd` / `month_verified_actual_usd` shows only the verified subset;
+- `estimated_cost_usd`: the explicit numeric reserve used for that call;
+- `cap_charge_usd`: the numeric amount carried into later cap checks—the higher of
+  reserve and verified actual cost.
+
+For read-only legacy reconciliation, an old row without `estimated_cost_usd` is assigned a
+numeric estimate only when `cost_basis` exactly matches `ESTIMATE $… (model price DO NOT
+KNOW…)`; ambiguous text and historical zero/unknown costs remain unresolved. This never
+rewrites the log or turns an estimate into a verified actual.
+
+Every call first fsyncs an `image_call_intent` row with a unique `intent_id` and positive
+reserve. Its completion row supersedes that intent. A crash between call and completion
+therefore leaves a blocking reserve/unknown actual rather than an invisible spend. A
+Draft-Stills-only inter-process lock serializes check/call/append sequences; other credit
+programs do not yet share that lock, so cross-program concurrency remains an open limit.
+Monetary values are not rounded to zero. Actual cost is recomputed from token usage and
+recorded/current prices rather than trusted from `cost_status` alone. Bad timestamps and
+unreadable rows are flagged, not silently dropped.
+
+Resume filenames use the shot's original unfiltered source index, so changing `--only`
+does not re-pay an exact stable-name candidate. Any fuzzy legacy filename match,
+sanitized-stem collision, mixed-type shot-ID ambiguity, or orphaned `.tmp` from an
+interrupted write stops for manual review instead of misattributing a shot or paying again. Image bytes are published by
+atomic hard link; a handled write failure leaves no partial destination PNG.
+
+Unknown, partial, zero-without-usage, negative, or non-numeric usage is never treated as
+free. Unknown actuals and unreadable/unpriced legacy rows produce
+`RECONCILIATION_REQUIRED` and block another paid run. A failed request is logged with its
+numeric reserve and unknown actual, then stops. Missing response usage does the same. If
+verified actual cost exceeds reserve, the higher actual amount is logged and the run stops
+before another call. These gates do not prove that a user-supplied reserve is an upper
+bound; they prevent silent undercounting and make any excess visible.
+
+The default `gpt-image-2` price is currently **DO NOT KNOW**, so its paid calls are
+blocked until an officially verified numeric price is added and Jason approves. No paid
+run is part of the documentation or test workflow.
+
+## Remaining limits
+
+- The live HTTP/multipart path and the provider's actual `usage` response shape are
+  **DO NOT KNOW / UNVERIFIED**; tests use fake responses only.
+- Other credit programs do not participate in the Draft-Stills lock. A malformed shared
+  JSONL row can therefore block paid runs even when another program wrote it; this is a
+  deliberate fail-closed availability coupling, not a claim of cross-program locking.
+- Intent completion is superseded across the whole log, including month boundaries. An
+  unresolved prior-month intent carries a separate numeric reserve and blocks the next
+  month with `RECONCILIATION_REQUIRED`; it is not forgotten or silently added to the new
+  month's spend. Manual reconciliation is still required for legacy unknown rows.
+- Actual-cost verification proves internal token/price arithmetic, not row authenticity.
+  Monetary tracking refuses values below `1e-9` USD as an engineering floor against float
+  underflow; this is not a provider minimum or price claim.
+- Lock contention stops with an error before spend; it does not produce a render or a
+  successful manifest.
 
 ## Tests
 
 ```
+py -m pytest -q
 py -m unittest discover -s tests
 ```
 
-Pure tests with synthetic shot lists and a fake API payload — no key, no network, no spend.
+Synthetic shot lists, temporary ledger homes, and fake API payloads only — no key, real
+network call, real spend, or paid run.
+
+— Vibe Computer Code
