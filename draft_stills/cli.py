@@ -202,22 +202,29 @@ def main(argv=None) -> int:
         t.fail("No usable image prompts in that shot list.")
 
     reserve = estimated_image_cost(a.model, a.estimate_per_image_usd)
-    ledger = read_month_ledger(usage_log())
+    try:
+        ledger = read_month_ledger(usage_log())
+        ledger_error = None
+    except SharedLedgerError as exc:  # unreadable/overflow log: report unknown, never crash
+        ledger = None
+        ledger_error = str(exc)
+    lv = lambda key: ledger[key] if ledger is not None else None
     report = {
         "mode": "preview" if not a.run else "run", "shots": len(prompts),
         "reference_images": len(refs), "reference_files": [ref.name for ref in refs], "api_calls": 0,
         "planned_api_calls": len(prompts) if a.run else 0,
-        "month_spent_usd": (ledger["actual_spend_usd"] if not (ledger["unknown_actual_entries"]
-                             or ledger["prior_unknown_actual_entries"]) else None),
-        "month_verified_actual_usd": ledger["actual_spend_usd"],
-        "month_prior_unresolved_entries": ledger["prior_unresolved_entries"],
-        "month_prior_unresolved_cap_charge_usd": ledger["prior_unresolved_cap_charge_usd"],
-        "month_estimated_usd": ledger["estimated_spend_usd"],
-        "month_cap_charge_usd": ledger["cap_charge_usd"], "monthly_cap_usd": a.monthly_cap,
-        "ledger_status": ledger["status"], **_shared_report(),
-        "ledger_unknown_cap_entries": ledger["unknown_cap_entries"],
-        "ledger_unknown_actual_entries": ledger["unknown_actual_entries"],
-        "ledger_unreadable_entries": ledger["unreadable_entries"],
+        "month_spent_usd": (lv("actual_spend_usd") if not (lv("unknown_actual_entries")
+                             or lv("prior_unknown_actual_entries")) else None),
+        "month_verified_actual_usd": lv("actual_spend_usd"),
+        "month_prior_unresolved_entries": lv("prior_unresolved_entries"),
+        "month_prior_unresolved_cap_charge_usd": lv("prior_unresolved_cap_charge_usd"),
+        "month_estimated_usd": lv("estimated_spend_usd"),
+        "month_cap_charge_usd": lv("cap_charge_usd"), "monthly_cap_usd": a.monthly_cap,
+        "ledger_status": lv("status") if ledger is not None else ledger_error,
+        **_shared_report(),
+        "ledger_unknown_cap_entries": lv("unknown_cap_entries"),
+        "ledger_unknown_actual_entries": lv("unknown_actual_entries"),
+        "ledger_unreadable_entries": lv("unreadable_entries"),
         "estimated_cost_per_image_usd": reserve,
         "planned_estimated_spend_usd": reserve * len(prompts) if reserve is not None else None,
         "estimate_basis": ESTIMATE_BASIS if reserve is not None else "DO_NOT_KNOW__NO_NUMERIC_RESERVE_SUPPLIED",
@@ -239,15 +246,15 @@ def main(argv=None) -> int:
         return 0
 
     # Initial gates create no output folder and make no provider call.
-    if ledger["status"] != "ok":
-        t.fail(f"PAID RUN BLOCKED: ledger reconciliation required ({ledger}); no API call was made")
+    if ledger is None or ledger["status"] != "ok":
+        t.fail(f"PAID RUN BLOCKED: ledger reconciliation required ({ledger_error or ledger}); no API call was made")
     try:
         require_priced_model(a.model)
     except ValueError as exc:
         t.fail(str(exc))
     if reserve is None:
         t.fail("PAID RUN BLOCKED: --estimate-per-image-usd is required; no API call was made")
-    if ledger["cap_charge_usd"] >= a.monthly_cap:
+    if ledger is not None and ledger["cap_charge_usd"] >= a.monthly_cap:
         t.fail(f"Monthly cap ${a.monthly_cap:.2f} already reached (${ledger['cap_charge_usd']:.2f} charged).")
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
@@ -255,7 +262,10 @@ def main(argv=None) -> int:
 
     with paid_ledger_lock(usage_log()):
         # Re-read after acquiring the lock; another draft-stills run may have appended.
-        ledger = read_month_ledger(usage_log())
+        try:
+            ledger = read_month_ledger(usage_log())
+        except SharedLedgerError as exc:
+            t.fail(f"PAID RUN BLOCKED after ledger lock: {exc}; no API call was made")
         if ledger["status"] != "ok" or ledger["cap_charge_usd"] >= a.monthly_cap:
             t.fail(f"PAID RUN BLOCKED after ledger lock: {ledger}; no API call was made")
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -372,7 +382,12 @@ def main(argv=None) -> int:
                 failed.append({"shot": pr["shot"], "intent_id": intent_id, "error": "; ".join(reasons) + "; stopping"})
                 break
 
-        closing = read_month_ledger(usage_log())
+        try:
+            closing = read_month_ledger(usage_log())
+            closing_error = None
+        except SharedLedgerError as exc:  # still write the receipt; just mark the month unknown
+            closing = None
+            closing_error = str(exc)
         manifest = {
             "generated": dt.datetime.now().isoformat(timespec="seconds"), "model": a.model,
             "size": a.size, "quality": a.quality, "shotlist": str(shot_path),
@@ -385,9 +400,10 @@ def main(argv=None) -> int:
             "cap_charge_usd": run_cap_charge, "estimated_cost_per_image_usd": reserve,
             "estimate_basis": ESTIMATE_BASIS,
             "month_opening_cap_charge_usd": opening_cap,
-            "month_closing_cap_charge_usd": closing["cap_charge_usd"] if not closing["unknown_cap_entries"] else None,
-            "month_closing_known_cap_charge_usd": closing["cap_charge_usd"],
-            "ledger_status_after": closing["status"],
+            "month_closing_cap_charge_usd": (closing["cap_charge_usd"] if not closing["unknown_cap_entries"] else None) if closing is not None else None,
+            "month_closing_known_cap_charge_usd": closing["cap_charge_usd"] if closing is not None else None,
+            "ledger_status_after": closing["status"] if closing is not None else closing_error,
+            "ledger_closing_error": closing_error,
             "generated_files": [_filename(pr) for pr in prompts if pr["shot"] in saved],
             "saved": saved, "skipped_existing": skipped, "failed": failed,
             "animation_handoff": animation_handoff(shot_list),
