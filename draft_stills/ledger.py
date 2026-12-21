@@ -70,6 +70,26 @@ def _month_of(value: object) -> str | None:
     return month if value[:7] == month else None
 
 
+def _read_text_fail_closed(path: Path) -> str:
+    """Direct read; Path.exists() is not trusted (it can report False when access is
+    denied, which would look like a missing - and therefore empty - log).
+
+    Only a genuine FileNotFoundError means "missing"; any other OSError retries briefly
+    (Windows refuses to swap a file in the instant another program reads it), then
+    fails closed as SharedLedgerError. Never writes or repairs anything.
+    """
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise SharedLedgerError(f"{path.name} can't be opened, so the shared month can't be checked") from None
+            time.sleep(0.05)
+
+
 def _verified_actual(row: dict, actual: float | None) -> bool:
     """Recompute actual from tokens and recorded/current prices; status alone is insufficient."""
     if _positive(actual) is None:
@@ -110,11 +130,13 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
         "prior_unknown_cap_entries": 0, "prior_unknown_actual_entries": 0,
         "actual_spend_status": "VERIFIED_NUMERIC_TOTAL",
     }
-    if not path.exists():
+    try:
+        log_text = _read_text_fail_closed(path)
+    except FileNotFoundError:
         result["status"] = "ok"
         return result
     parsed_rows: list[tuple[int, dict, dt.datetime]] = []
-    for index, raw in enumerate(path.read_text(encoding="utf-8").splitlines()):
+    for index, raw in enumerate(log_text.splitlines()):
         if not raw.strip():
             continue
         try:
@@ -195,6 +217,10 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
     for key in ("actual_spend_usd", "estimated_spend_usd", "cap_charge_usd",
                 "prior_unresolved_cap_charge_usd"):
         result[key] = float(result[key])  # never round a small positive charge to zero
+        if not math.isfinite(result[key]):
+            # a nonfinite total would be invalid JSON (inf) and meaningless; refuse instead
+            raise SharedLedgerError(f"{path.name} holds more than can be represented as a total, "
+                                    "so the month can't be checked")
     result["status"] = (
         "ok" if not (result["unknown_cap_entries"] or result["unknown_actual_entries"]
                      or result["unreadable_entries"] or result["prior_unresolved_entries"])
@@ -287,16 +313,10 @@ def shared_ledger_lock(log_path: str | os.PathLike[str], wait: float = 30.0):
 
 def _reserved_by_others(log_path: Path, month: str) -> float:
     path = log_path.with_name(log_path.name + ".reserved.json")
-    for attempt in range(40):
-        try:
-            raw = path.read_text(encoding="utf-8")
-            break
-        except FileNotFoundError:
-            return 0.0
-        except PermissionError:  # Windows, in the instant another program swaps the file
-            if attempt == 39:
-                raise SharedLedgerError(f"{path.name} can't be opened, so the shared month can't be checked") from None
-            time.sleep(0.05)
+    try:
+        raw = _read_text_fail_closed(path)
+    except FileNotFoundError:
+        return 0.0  # genuinely missing: nothing is set aside
     try:
         total = 0.0
         for row in json.loads(raw).values():
@@ -306,6 +326,9 @@ def _reserved_by_others(log_path: Path, month: str) -> float:
                 raise ValueError("usd or time")
             if when == month:
                 total += usd
+        if not math.isfinite(total):
+            raise SharedLedgerError(f"{path.name} holds more than can be represented as a total, "
+                                    "so the shared month can't be checked")
         return total
     except (ValueError, TypeError, KeyError, AttributeError):
         raise SharedLedgerError(f"{path.name} can't be read, so the shared month can't be checked") from None
@@ -317,8 +340,12 @@ def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> 
     month = month or dt.date.today().strftime("%Y-%m")
     path = Path(log_path)
     charges: dict[object, tuple[str, float]] = {}
-    if path.exists():
-        for index, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines()):
+    try:
+        log_text = _read_text_fail_closed(path)
+    except FileNotFoundError:
+        log_text = None  # genuinely missing log: no logged runs this month
+    if log_text is not None:
+        for index, raw in enumerate(log_text.splitlines()):
             if not raw.strip():
                 continue
             try:
@@ -338,7 +365,11 @@ def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> 
             intent = row.get("intent_id")
             key = intent if isinstance(intent, str) and intent.strip() else index
             charges[key] = (when, max(amounts))
-    return sum(usd for when, usd in charges.values() if when == month) + _reserved_by_others(path, month)
+    total = sum(usd for when, usd in charges.values() if when == month) + _reserved_by_others(path, month)
+    if not math.isfinite(total):
+        raise SharedLedgerError(f"{path.name} holds more than can be represented as a total, "
+                                "so the shared month can't be checked")
+    return total
 
 
 def shared_cap(log_path: str | os.PathLike[str]) -> float:
