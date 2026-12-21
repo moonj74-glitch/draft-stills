@@ -47,11 +47,13 @@ def test_paid_run_with_unreadable_ledger_fails_closed_before_provider(tmp_path, 
     monkeypatch.setattr(cli, "call_image_api", lambda *a, **kw: seen.append(1) or (PNG, USAGE))
     real = _deny_log()
     try:
-        with pytest.raises(SystemExit):
+        with pytest.raises(ValueError, match="PAID RUN BLOCKED: ledger reconciliation required"):
             cli.main(paid_args(shot_file(tmp_path), out))
     finally:
         Path.read_text = real
     assert seen == [], "no provider call may happen when the ledger is unknown"
+    report = json.loads(capsys.readouterr().out)
+    assert report["api_calls"] == 0 and report["month_cap_charge_usd"] is None
     assert not out.exists()
 
 
