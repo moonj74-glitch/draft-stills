@@ -16,8 +16,31 @@ SAFE_PROMPT_CHARS = re.compile(r"[^\w\s.,:;()'\"&/!?-]")
 
 
 def load_shot_list(path: Path) -> dict:
-    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    return data.get("shot_list", data)
+    """The shot list, or a ValueError saying what is wrong with the file."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{Path(path).name} has a typo or is cut short near line {exc.lineno}: {exc.msg}") from exc
+    shot_list = data.get("shot_list", data) if isinstance(data, dict) else data
+    if not isinstance(shot_list, dict) or not isinstance(shot_list.get("sections"), list):
+        raise ValueError(f"{Path(path).name} is not a shot list: it has no sections")
+    seen: set[str] = set()
+    for number, section in enumerate(shot_list["sections"], 1):
+        shots = section.get("shots") if isinstance(section, dict) else None
+        if not isinstance(shots, list) or not all(isinstance(shot, dict) for shot in shots):
+            raise ValueError(f"section {number} of the shot list has no proper list of shots")
+        for shot in shots:
+            label = shot.get("shot")
+            if isinstance(label, bool) or not isinstance(label, (int, str)) or not str(label).strip():
+                raise ValueError(f"section {number} has a shot without a number")
+            if str(label) in seen:
+                # Results are recorded by shot number, so two shots with one number can't be told apart
+                raise ValueError(f"two shots are numbered {label}; renumber the shot list first")
+            seen.add(str(label))
+            for key in ("image_prompt", "end_frame_prompt", "motion_prompt"):
+                if shot.get(key) is not None and not isinstance(shot[key], str):
+                    raise ValueError(f"shot {label}: {key} should be text")
+    return shot_list
 
 
 END_FRAME_HANDOFF_REQUIRED = "NOT_GENERATED__ANIMATION_HANDOFF_REQUIRED"
@@ -172,6 +195,19 @@ def parse_image_response(payload: dict) -> tuple[bytes, dict]:
         "output_tokens": usage.get("output_tokens"),
         "total_tokens": usage.get("total_tokens"),
     }
+
+
+def picture_problem(data: bytes) -> str | None:
+    """Why these bytes are not one whole PNG, or None if they are."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "the service did not send a PNG picture"
+    at = 8
+    while at + 12 <= len(data):
+        length, kind = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8]
+        at += 12 + length
+        if kind == b"IEND" and at <= len(data):
+            return None
+    return "the picture is cut short"
 
 
 def cost_from_usage(model: str, usage: dict) -> float | None:

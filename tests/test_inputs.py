@@ -1,0 +1,93 @@
+"""Bad input is refused before any call, and only whole pictures count. Every provider call is fake."""
+import json
+
+import pytest
+
+from draft_stills import cli, core
+from test_cli import PNG, SHOTLIST, USAGE, home, last_report, paid_args, shot_file  # noqa: F401
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    made = []
+    monkeypatch.setenv(cli.KEY_ENV, "fake")
+    monkeypatch.setattr(cli, "call_image_api", lambda prompt, *a: made.append(prompt) or (PNG, dict(USAGE)))
+    return made
+
+
+def test_only_needs_a_number(tmp_path, home, calls):
+    with pytest.raises(SystemExit):
+        cli.main(paid_args(shot_file(tmp_path), tmp_path / "out", "--only"))
+    assert calls == [] and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("numbers,named", [(["3", "99"], "99"), (["2"], "2")])  # 2 is a lip-sync shot
+def test_only_names_the_shots_it_cannot_make(tmp_path, home, calls, numbers, named):
+    with pytest.raises(ValueError, match=f"shot {named} "):
+        cli.main(paid_args(shot_file(tmp_path), tmp_path / "out", "--only", *numbers))
+    assert calls == []
+
+
+def test_a_reference_folder_without_pictures_is_refused(tmp_path, home, calls):
+    (tmp_path / "boards").mkdir()
+    (tmp_path / "boards" / "notes.txt").write_text("x")
+    with pytest.raises(ValueError, match="reference folder"):
+        cli.main(paid_args(shot_file(tmp_path), tmp_path / "out", "--reference", str(tmp_path / "boards")))
+    assert calls == []
+
+
+def test_preview_names_the_reference_pictures(tmp_path, home, capsys):
+    (tmp_path / "boards").mkdir()
+    (tmp_path / "boards" / "Other Song.png").write_bytes(PNG)
+    cli.main(["--shotlist", str(shot_file(tmp_path)), "--output", str(tmp_path / "out"), "--json",
+              "--reference", str(tmp_path / "boards")])
+    assert last_report(capsys)["reference_files"] == ["Other Song.png"]
+
+
+def sections(*shots):
+    return {"sections": [{"shots": list(shots)}]}
+
+
+@pytest.mark.parametrize("data,words", [
+    ("{cut", "cut short"), ([1], "no sections"), ({"shot_list": []}, "no sections"), ({"sections": ["x"]}, "section 1"),
+    ({"sections": [{"shots": ["x"]}]}, "section 1"), (sections({"image_prompt": "a"}), "without a number"),
+    (sections({"shot": True}), "without a number"), (sections({"shot": 1, "image_prompt": 5}), "should be text"),
+    (sections({"shot": 1}, {"shot": 1}), "two shots are numbered 1"), (sections({"shot": 1}, {"shot": "1"}), "two shots"),
+])
+def test_a_damaged_shot_list_says_what_is_wrong(tmp_path, home, data, words):
+    f = tmp_path / "s.json"
+    f.write_text(data if isinstance(data, str) else json.dumps(data))
+    with pytest.raises(ValueError, match=words):
+        core.load_shot_list(f)
+
+
+@pytest.mark.parametrize("sent,words", [(b'{"error": "x"}', "did not send a PNG"), (PNG[:-1], "cut short"), (b"", "did not send"),
+                                        (PNG[:40], "cut short")])
+def test_only_a_whole_picture_is_saved_and_the_shot_is_not_paid_for_twice(tmp_path, home, calls, monkeypatch, capsys, sent, words):
+    monkeypatch.setattr(cli, "call_image_api", lambda prompt, *a: calls.append(prompt) or (sent, dict(USAGE)))
+    out = tmp_path / "out"
+    assert cli.main(paid_args(shot_file(tmp_path), out)) == 1
+    report = last_report(capsys)
+    assert report["saved"] == [] and report["generated_files"] == [] and words in report["failed"][0]["error"]
+    assert (out / "001_1.png.unusable.tmp").read_bytes() == sent and not list(out.glob("*.png"))
+    assert report["actual_spend_usd"] > 0 and report["ledger_status_after"] == "ok"
+    assert cli.main(paid_args(shot_file(tmp_path), out)) == 1
+    assert "manual review" in last_report(capsys)["failed"][0]["error"] and len(calls) == 1
+
+
+def test_a_second_run_keeps_the_first_record(tmp_path, home, calls, capsys):
+    out = tmp_path / "out"
+    cli.main(paid_args(shot_file(tmp_path), out, "--only", "1"))
+    first = (out / "run-manifest.json").read_bytes()
+    cli.main(paid_args(shot_file(tmp_path), out))
+    cli.main(paid_args(shot_file(tmp_path), out))
+    assert (out / "run-manifest-1.json").read_bytes() == first
+    assert sorted(p.name for p in out.glob("*.json")) == ["run-manifest-1.json", "run-manifest-2.json", "run-manifest.json"]
+    assert last_report(capsys)["skipped_existing"] == [1, 3] and len(calls) == 2
+
+
+def test_the_paid_run_is_still_blocked_for_the_default_model(tmp_path, home, calls):
+    args = [a for a in paid_args(shot_file(tmp_path), tmp_path / "out") if a not in ("--model", "test-image")]
+    with pytest.raises(ValueError, match="PAID RUN BLOCKED"):
+        cli.main(args)
+    assert calls == []

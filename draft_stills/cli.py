@@ -22,6 +22,7 @@ import transcriber as t  # installed shared dependency: approved-path rules
 from .core import (DEFAULT_MODEL, DEFAULT_SIZE, GENERATIONS_URL, PRICE_PER_MTOK, VALID_SIZES,
                    animation_handoff, build_edit_body, build_request_body, cost_from_usage, estimated_image_cost,
                    find_reference_images, image_prompts, load_shot_list, parse_image_response,
+                   picture_problem,
                    require_priced_model, safe_filename)
 from .ledger import (append_ledger_row, month_ledger as read_month_ledger,
                      month_spend as ledger_month_spend, paid_ledger_lock)
@@ -98,6 +99,16 @@ def _exclusive_bytes(path: Path, data: bytes) -> None:
         temp.unlink(missing_ok=True)
 
 
+def _write_manifest(path: Path, data: bytes) -> None:
+    """Write this run's record. An earlier run's record is kept beside it as run-manifest-1.json, -2 ..."""
+    if path.exists():
+        number = 1
+        while (kept := path.with_name(f"{path.stem}-{number}{path.suffix}")).exists():
+            number += 1
+        path.rename(kept)
+    _exclusive_bytes(path, data)
+
+
 def _filename(prompt: dict) -> str:
     return safe_filename(prompt["shot"], prompt["source_index"])
 
@@ -131,7 +142,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="draft-stills", description=__doc__)
     p.add_argument("--shotlist", required=True)
     p.add_argument("--output", required=True, help="NEW output folder for candidate stills")
-    p.add_argument("--only", nargs="*", help="only these shot numbers")
+    p.add_argument("--only", nargs="+", help="only these shot numbers")
     p.add_argument("--size", default=DEFAULT_SIZE, choices=list(VALID_SIZES))
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--quality", default="medium", choices=["low", "medium", "high", "auto"])
@@ -153,8 +164,13 @@ def main(argv=None) -> int:
         prompt["source_index"] = source_index  # stable before --only filtering
     refs = (find_reference_images(t.approved(a.reference, exists=True, folder=True), shot_list.get("song_title"))
             if a.reference else [])
+    if a.reference and not refs:
+        t.fail("The reference folder has no PNG, JPG or WEBP pictures. Leave --reference off to make stills without one.")
     if a.only:
         wanted = {str(x) for x in a.only}
+        unknown = sorted(wanted - {str(pr["shot"]) for pr in prompts})
+        if unknown:
+            t.fail("--only: no still to make for shot " + ", ".join(unknown) + " (not in the list, a lip-sync shot, or no image prompt)")
         prompts = [pr for pr in prompts if str(pr["shot"]) in wanted]
     if not prompts:
         t.fail("No usable image prompts in that shot list.")
@@ -163,7 +179,7 @@ def main(argv=None) -> int:
     ledger = read_month_ledger(usage_log())
     report = {
         "mode": "preview" if not a.run else "run", "shots": len(prompts),
-        "reference_images": len(refs), "api_calls": 0,
+        "reference_images": len(refs), "reference_files": [ref.name for ref in refs], "api_calls": 0,
         "planned_api_calls": len(prompts) if a.run else 0,
         "month_spent_usd": (ledger["actual_spend_usd"] if not (ledger["unknown_actual_entries"]
                              or ledger["prior_unknown_actual_entries"]) else None),
@@ -298,8 +314,14 @@ def main(argv=None) -> int:
             run_cap_charge += cap_charge
             spent += cap_charge
             output_error = None
+            problem = picture_problem(png)
             try:
-                _exclusive_bytes(dest, png)
+                if problem:
+                    # It was paid for, so keep it; the .tmp ending stops a later run from paying for this shot again unseen
+                    _exclusive_bytes(dest.with_name(dest.name + ".unusable.tmp"), png)
+                    output_error = f"{problem}; what it sent is kept as {dest.name}.unusable.tmp"
+                else:
+                    _exclusive_bytes(dest, png)
             except OSError as exc:
                 output_error = _safe_error(exc, key)
             if not output_error:
@@ -313,7 +335,7 @@ def main(argv=None) -> int:
                     cap_charge=cap_charge, refs=refs,
                     event="image_generated_output_failed" if output_error else "image_generated",
                     estimate_exceeded=estimate_exceeded,
-                    error_type="OSError" if output_error else None,
+                    error_type=("UnusablePicture" if problem else "OSError") if output_error else None,
                 )
             except (OSError, ValueError) as ledger_exc:
                 completion_failures += 1
@@ -354,7 +376,7 @@ def main(argv=None) -> int:
             "animation_handoff_note": "START FRAMES ONLY; end frames are not generated or sent; later animation approval required.",
             "note": "Candidates only; nothing is approved or used automatically.",
         }
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        _write_manifest(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
         print(json.dumps({**manifest, "output": str(out_dir)}))
         return 0 if not failed else 1
 

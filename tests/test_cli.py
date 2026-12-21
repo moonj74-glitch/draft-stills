@@ -1,4 +1,5 @@
 """Synthetic CLI/ledger tests; every provider call is fake. Signed: Vibe Computer Code."""
+import base64
 import datetime as dt
 import json
 
@@ -20,6 +21,7 @@ SHOTLIST = {
         ]
     }
 }
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADAgH/p9pTBQAAAABJRU5ErkJggg==")
 USAGE = {"input_tokens": 100, "output_tokens": 200, "total_tokens": 300}  # $0.0005 at test prices
 
 
@@ -181,7 +183,7 @@ def test_reference_images_sent_as_edit_request_and_numeric_ledger(tmp_path, home
     def fake_api(prompt, key, size, refs=None, model=None, quality=None):
         captured["prompt"] = prompt
         captured["refs"] = refs
-        return b"\x89PNG new", USAGE
+        return PNG, USAGE
 
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
     monkeypatch.setattr(cli, "call_image_api", fake_api)
@@ -219,7 +221,7 @@ def test_per_image_cap_stops_before_spend(tmp_path, home, capsys, monkeypatch):
     }) + "\n", encoding="utf-8")
     calls = []
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
-    monkeypatch.setattr(cli, "call_image_api", lambda *args: calls.append(args) or (b"\x89PNG", USAGE))
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: calls.append(args) or (PNG, USAGE))
     rc = cli.main(paid_args(shot, tmp_path / "out", "--monthly-cap", "20.0"))
     report = last_report(capsys)
     assert rc == 1 and calls == [] and report["api_calls"] == 0
@@ -230,13 +232,13 @@ def test_per_image_cap_stops_before_spend(tmp_path, home, capsys, monkeypatch):
 def test_numeric_cap_charge_persists_across_runs(tmp_path, home, capsys, monkeypatch):
     shot = shot_file(tmp_path)
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
-    monkeypatch.setattr(cli, "call_image_api", lambda *args: (b"\x89PNG", USAGE))
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: (PNG, USAGE))
     rc = cli.main(paid_args(shot, tmp_path / "first", "--only", "1"))
     first = last_report(capsys)
     assert rc == 0 and first["cap_charge_usd"] == 0.25
 
     calls = []
-    monkeypatch.setattr(cli, "call_image_api", lambda *args: calls.append(args) or (b"\x89PNG", USAGE))
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: calls.append(args) or (PNG, USAGE))
     rc = cli.main(paid_args(shot, tmp_path / "second", "--only", "3", "--monthly-cap", "0.30"))
     second = last_report(capsys)
     assert rc == 1 and calls == [] and second["api_calls"] == 0
@@ -247,7 +249,7 @@ def test_numeric_cap_charge_persists_across_runs(tmp_path, home, capsys, monkeyp
 
 def test_actual_above_reserve_is_charged_and_stops_next_call(tmp_path, home, capsys, monkeypatch):
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
-    monkeypatch.setattr(cli, "call_image_api", lambda *args: (b"\x89PNG", USAGE))
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: (PNG, USAGE))
     out = tmp_path / "out"
     rc = cli.main(paid_args(shot_file(tmp_path), out, "--estimate-per-image-usd", "0.0001"))
     report = last_report(capsys)
@@ -263,7 +265,7 @@ def test_actual_above_reserve_is_charged_and_stops_next_call(tmp_path, home, cap
 
 def test_missing_usage_marks_actual_unknown_and_stops(tmp_path, home, capsys, monkeypatch):
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
-    monkeypatch.setattr(cli, "call_image_api", lambda *args: (b"\x89PNG", {}))
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: (PNG, {}))
     out = tmp_path / "out"
     rc = cli.main(paid_args(shot_file(tmp_path), out))
     report = last_report(capsys)
@@ -274,7 +276,7 @@ def test_missing_usage_marks_actual_unknown_and_stops(tmp_path, home, capsys, mo
 
 def test_completion_append_failure_leaves_blocking_write_ahead_intent(tmp_path, home, capsys, monkeypatch):
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
-    monkeypatch.setattr(cli, "call_image_api", lambda *args: (b"\x89PNG", USAGE))
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: (PNG, USAGE))
     real_append = cli._append_call_row
     def fail_completion(**kwargs):
         if kwargs["event"] != "image_call_intent":
@@ -306,12 +308,12 @@ def test_resume_with_different_only_filter_never_repays_existing_shot(tmp_path, 
     shot = shot_file(tmp_path)
     out = tmp_path / "out"
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
-    monkeypatch.setattr(cli, "call_image_api", lambda *args: (b"\x89PNG", USAGE))
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: (PNG, USAGE))
     rc = cli.main(paid_args(shot, out))
     assert rc == 0
     last_report(capsys)
     calls = []
-    monkeypatch.setattr(cli, "call_image_api", lambda *args: calls.append(args) or (b"\x89PNG", USAGE))
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: calls.append(args) or (PNG, USAGE))
     rc = cli.main(paid_args(shot, out, "--only", "3"))
     report = last_report(capsys)
     assert rc == 0 and calls == [] and report["api_calls"] == 0
@@ -330,7 +332,7 @@ def test_only_plan_uses_stable_source_index(tmp_path, home, capsys):
 def test_tiny_positive_reserve_is_never_rounded_to_zero(tmp_path, home, capsys, monkeypatch):
     monkeypatch.setitem(core.PRICE_PER_MTOK, "test-image", (0.00001, 0.00002))
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
-    monkeypatch.setattr(cli, "call_image_api", lambda *args: (b"\x89PNG", USAGE))
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: (PNG, USAGE))
     rc = cli.main(paid_args(shot_file(tmp_path), tmp_path / "out", "--only", "1",
                             "--estimate-per-image-usd", "0.0000001"))
     report = last_report(capsys)

@@ -37,7 +37,13 @@ A real paid command needs Jason's approved numeric reserve in place of the examp
 a verified model price, a reconciled ledger, and his explicit yes for that exact run.
 
 Paths must be absolute local paths on `C:\` outside OneDrive. New output folders are the
-normal route; resume mode skips existing candidate images.
+normal route; resume mode skips existing candidate images. Each run writes `run-manifest.json`; an earlier
+run's record is kept as `run-manifest-1.json`, `-2` and so on.
+
+Refused before anything is spent: a shot list that is damaged, or has a shot without a number or two shots with the
+same number; `--only` with no numbers or with one that has no still to make; and a `--reference` folder without
+pictures. What the service sends back is only saved as a candidate if it is one whole PNG. Anything else is kept as
+`....png.unusable.tmp`, the run stops, and a later run won't pay for that shot again until you've looked at it.
 
 ## Model, quality, size, and cap flags
 
