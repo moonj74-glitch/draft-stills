@@ -52,6 +52,24 @@ def _time(value: object) -> dt.datetime | None:
     return parsed if parsed.year >= 1 else None
 
 
+def _month_of(value: object) -> str | None:
+    """The month a ledger line belongs to, or None when nobody can tell.
+
+    A missing, malformed or ambiguous date (including a nominally older line whose
+    month cannot be determined) must never be silently dropped from a money check:
+    the same rule Shot List Maker's creditcore applies with _check_time. The string's
+    own month prefix must agree with the parsed date, so odd spellings can't slip
+    through a startswith test.
+    """
+    if not isinstance(value, str):
+        return None
+    parsed = _time(value)
+    if parsed is None:
+        return None
+    month = parsed.strftime("%Y-%m")
+    return month if value[:7] == month else None
+
+
 def _verified_actual(row: dict, actual: float | None) -> bool:
     """Recompute actual from tokens and recorded/current prices; status alone is insufficient."""
     if _positive(actual) is None:
@@ -283,9 +301,10 @@ def _reserved_by_others(log_path: Path, month: str) -> float:
         total = 0.0
         for row in json.loads(raw).values():
             usd = _number(row["usd"])
-            if usd is None or not isinstance(row["time"], str):
-                raise ValueError("usd")
-            if row["time"].startswith(month):
+            when = _month_of(row.get("time"))
+            if usd is None or when is None:
+                raise ValueError("usd or time")
+            if when == month:
                 total += usd
         return total
     except (ValueError, TypeError, KeyError, AttributeError):
@@ -310,13 +329,16 @@ def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> 
                 amounts = [_number(value) for value in given]
                 if not amounts or None in amounts:
                     raise ValueError("no usable cost")
+                when = _month_of(row.get("time"))
+                if when is None:
+                    raise ValueError("no usable date")
             except (ValueError, TypeError, AttributeError):
-                raise SharedLedgerError(f"line {index + 1} of {path.name} has no cost that can be read, "
+                raise SharedLedgerError(f"line {index + 1} of {path.name} has no cost or date that can be read, "
                                         "so the shared month can't be checked") from None
             intent = row.get("intent_id")
             key = intent if isinstance(intent, str) and intent.strip() else index
-            charges[key] = (str(row.get("time") or ""), max(amounts))
-    return sum(usd for when, usd in charges.values() if when.startswith(month)) + _reserved_by_others(path, month)
+            charges[key] = (when, max(amounts))
+    return sum(usd for when, usd in charges.values() if when == month) + _reserved_by_others(path, month)
 
 
 def shared_cap(log_path: str | os.PathLike[str]) -> float:
