@@ -21,7 +21,10 @@ from .core import MIN_TRACKABLE_USD
 def _number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:  # a whole number with hundreds of digits
+        return None
     return result if math.isfinite(result) and result >= 0 else None
 
 
@@ -49,7 +52,7 @@ def _time(value: object) -> dt.datetime | None:
         parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except (ValueError, TypeError):
         return None
-    return parsed if parsed.year >= 1 else None
+    return parsed if parsed.year >= 2000 else None  # older than any paid call: the date is wrong
 
 
 def _month_of(value: object) -> str | None:
@@ -70,7 +73,15 @@ def _month_of(value: object) -> str | None:
     return month if value[:7] == month else None
 
 
-def _read_text_fail_closed(path: Path) -> str:
+def _parse(text: str) -> object:
+    """JSON, or ValueError. Text nested thousands deep makes the parser give up with a different error."""
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError("nested too deeply to read") from None
+
+
+def _read_text_fail_closed(path: Path, errors: str = "replace") -> str:
     """Direct read; Path.exists() is not trusted (it can report False when access is
     denied, which would look like a missing - and therefore empty - log).
 
@@ -81,7 +92,7 @@ def _read_text_fail_closed(path: Path) -> str:
     deadline = time.monotonic() + 2.0
     while True:
         try:
-            return path.read_text(encoding="utf-8", errors="replace")
+            return path.read_text(encoding="utf-8", errors=errors)
         except FileNotFoundError:
             raise
         except OSError:
@@ -136,14 +147,15 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
         result["status"] = "ok"
         return result
     parsed_rows: list[tuple[int, dict, dt.datetime]] = []
-    for index, raw in enumerate(log_text.splitlines()):
+    # A record ends at a real line end only. splitlines() would also cut a title at a pasted U+2028 or U+0085.
+    for index, raw in enumerate(log_text.split("\n")):
         if not raw.strip():
             continue
         try:
-            row = json.loads(raw)
+            row = _parse(raw)
             if not isinstance(row, dict):
                 raise ValueError("not an object")
-        except (json.JSONDecodeError, ValueError):
+        except ValueError:
             result["unreadable_entries"] += 1
             result["unattributed_entries"] += 1
             result["unknown_cap_entries"] += 1
@@ -314,12 +326,14 @@ def shared_ledger_lock(log_path: str | os.PathLike[str], wait: float = 30.0):
 def _reserved_by_others(log_path: Path, month: str) -> float:
     path = log_path.with_name(log_path.name + ".reserved.json")
     try:
-        raw = _read_text_fail_closed(path)
+        raw = _read_text_fail_closed(path, errors="strict")
     except FileNotFoundError:
         return 0.0  # genuinely missing: nothing is set aside
+    except UnicodeDecodeError:  # no program writes this, so something else changed the file: don't trust its amounts
+        raise SharedLedgerError(f"{path.name} can't be read, so the shared month can't be checked") from None
     try:
         total = 0.0
-        for row in json.loads(raw).values():
+        for row in _parse(raw).values():
             usd = _number(row["usd"])
             when = _month_of(row.get("time"))
             if usd is None or when is None:
@@ -339,17 +353,20 @@ def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> 
     whichever is higher, plus what the others have set aside. A line nobody can price stops the check."""
     month = month or dt.date.today().strftime("%Y-%m")
     path = Path(log_path)
+    # Before the log: a program finishing a call writes the log first and clears its amount second, so a preview that
+    # takes no lock can for a moment count that call twice, never miss it. The check before a call holds the lock.
+    held = _reserved_by_others(path, month)
     charges: dict[object, tuple[str, float]] = {}
     try:
         log_text = _read_text_fail_closed(path)
     except FileNotFoundError:
         log_text = None  # genuinely missing log: no logged runs this month
     if log_text is not None:
-        for index, raw in enumerate(log_text.splitlines()):
+        for index, raw in enumerate(log_text.split("\n")):
             if not raw.strip():
                 continue
             try:
-                row = json.loads(raw)
+                row = _parse(raw)
                 given = [row[key] for key in ("cost_usd", "cap_charge_usd") if row.get(key) is not None]
                 if not given and row.get("estimated_cost_usd") is not None:
                     given = [row["estimated_cost_usd"]]
@@ -363,9 +380,10 @@ def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> 
                 raise SharedLedgerError(f"line {index + 1} of {path.name} has no cost or date that can be read, "
                                         "so the shared month can't be checked") from None
             intent = row.get("intent_id")
-            key = intent if isinstance(intent, str) and intent.strip() else index
+            # Only the program that made a call writes about it: the same id under another program is another call.
+            key = (str(row.get("program") or "?"), intent) if isinstance(intent, str) and intent.strip() else index
             charges[key] = (when, max(amounts))
-    total = sum(usd for when, usd in charges.values() if when == month) + _reserved_by_others(path, month)
+    total = sum(usd for when, usd in charges.values() if when == month) + held
     if not math.isfinite(total):
         raise SharedLedgerError(f"{path.name} holds more than can be represented as a total, "
                                 "so the shared month can't be checked")

@@ -388,6 +388,7 @@ def main(argv=None) -> int:
         except SharedLedgerError as exc:  # still write the receipt; just mark the month unknown
             closing = None
             closing_error = str(exc)
+        shared = _shared_report()
         manifest = {
             "generated": dt.datetime.now().isoformat(timespec="seconds"), "model": a.model,
             "size": a.size, "quality": a.quality, "shotlist": str(shot_path),
@@ -404,6 +405,8 @@ def main(argv=None) -> int:
             "month_closing_known_cap_charge_usd": closing["cap_charge_usd"] if closing is not None else None,
             "ledger_status_after": closing["status"] if closing is not None else closing_error,
             "ledger_closing_error": closing_error,
+            "shared_month_closing_counted_usd": shared["shared_month_counted_usd"],
+            "shared_month_closing_status": shared["shared_month_status"],
             "generated_files": [_filename(pr) for pr in prompts if pr["shot"] in saved],
             "saved": saved, "skipped_existing": skipped, "failed": failed,
             "animation_handoff": animation_handoff(shot_list),

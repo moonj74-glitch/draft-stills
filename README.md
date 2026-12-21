@@ -104,7 +104,9 @@ program's logged spending and what the others have set aside for calls in progre
 (`usage.jsonl.reserved.json`), and writes its intent row before letting go. Both its own cap and
 the shared one (`monthly_cap_usd` under `[common]` in the `config.toml` beside the log, or $150)
 must have room. The others count the intent row at its reserve. A line, reservation file or config
-that can't be read, or a config that points the others at a different log, stops the paid run.
+that can't be read, or a config that points the others at a different log, stops the paid run. A run's
+`run-manifest.json` also says what all the programs had spent when it ended
+(`shared_month_closing_counted_usd`), or `null` and why.
 The other two programs must be the versions that use this lock.
 
 Monetary values are not rounded to zero. Actual cost is recomputed from token usage and
