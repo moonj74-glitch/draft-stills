@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -207,6 +208,11 @@ def append_ledger_row(log_path: str | os.PathLike[str], row: dict) -> None:
     path = Path(log_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    with open(path, "ab+") as handle:  # after a line that was cut short, start a fresh one
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                payload = b"\n" + payload
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
     try:
         written = os.write(descriptor, payload)
@@ -217,12 +223,151 @@ def append_ledger_row(log_path: str | os.PathLike[str], row: dict) -> None:
         os.close(descriptor)
 
 
+# ---- The month shared with Shot List Maker and Sync Pitch Kit ---------------------------------
+# They write to the same usage.jsonl. Before a call each of them takes "usage.jsonl.lock", reads the month
+# fresh, and sets the call's highest cost aside in "usage.jsonl.reserved.json". Draft Stills takes the same
+# lock and counts what they set aside. Its own money is set aside by its intent row, which they count at
+# cap_charge_usd, so it is not written to their file as well (that would count it twice).
+
+SHARED_CAP_DEFAULT = 150.0  # the same default the other two programs use
+
+
+class SharedLedgerError(ValueError):
+    """The shared month can't be checked, so nothing may be spent."""
+
+
+@contextmanager
+def shared_ledger_lock(log_path: str | os.PathLike[str], wait: float = 30.0):
+    """The short lock every program sharing this log takes to check and write. The system drops it on a crash."""
+    path = Path(log_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a+b") as handle:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > end:
+                    raise SharedLedgerError("another program has held the shared usage log for too long; nothing was sent") from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _reserved_by_others(log_path: Path, month: str) -> float:
+    path = log_path.with_name(log_path.name + ".reserved.json")
+    for attempt in range(40):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            break
+        except FileNotFoundError:
+            return 0.0
+        except PermissionError:  # Windows, in the instant another program swaps the file
+            if attempt == 39:
+                raise SharedLedgerError(f"{path.name} can't be opened, so the shared month can't be checked") from None
+            time.sleep(0.05)
+    try:
+        total = 0.0
+        for row in json.loads(raw).values():
+            usd = _number(row["usd"])
+            if usd is None or not isinstance(row["time"], str):
+                raise ValueError("usd")
+            if row["time"].startswith(month):
+                total += usd
+        return total
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise SharedLedgerError(f"{path.name} can't be read, so the shared month can't be checked") from None
+
+
+def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> float:
+    """Everything that counts against the shared monthly cap: each program's logged calls at cost or reserve,
+    whichever is higher, plus what the others have set aside. A line nobody can price stops the check."""
+    month = month or dt.date.today().strftime("%Y-%m")
+    path = Path(log_path)
+    charges: dict[object, tuple[str, float]] = {}
+    if path.exists():
+        for index, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines()):
+            if not raw.strip():
+                continue
+            try:
+                row = json.loads(raw)
+                given = [row[key] for key in ("cost_usd", "cap_charge_usd") if row.get(key) is not None]
+                if not given and row.get("estimated_cost_usd") is not None:
+                    given = [row["estimated_cost_usd"]]
+                amounts = [_number(value) for value in given]
+                if not amounts or None in amounts:
+                    raise ValueError("no usable cost")
+            except (ValueError, TypeError, AttributeError):
+                raise SharedLedgerError(f"line {index + 1} of {path.name} has no cost that can be read, "
+                                        "so the shared month can't be checked") from None
+            intent = row.get("intent_id")
+            key = intent if isinstance(intent, str) and intent.strip() else index
+            charges[key] = (str(row.get("time") or ""), max(amounts))
+    return sum(usd for when, usd in charges.values() if when.startswith(month)) + _reserved_by_others(path, month)
+
+
+def shared_cap(log_path: str | os.PathLike[str]) -> float:
+    """The shared monthly cap from [common] in the config.toml beside the log (read only), or its default."""
+    path = Path(log_path)
+    config = path.with_name("config.toml")
+    if not config.exists():
+        return SHARED_CAP_DEFAULT
+    try:
+        import tomllib
+        common = tomllib.loads(config.read_text(encoding="utf-8")).get("common", {})
+        cap, log = common.get("monthly_cap_usd", SHARED_CAP_DEFAULT), common.get("usage_log")
+    except ImportError:
+        raise SharedLedgerError("reading the shared cap from config.toml needs Python 3.11 or newer") from None
+    except (ValueError, AttributeError, OSError) as exc:
+        raise SharedLedgerError(f"config.toml can't be read, so the shared cap isn't known: {exc}") from None
+    if _number(cap) is None:
+        raise SharedLedgerError(f"monthly_cap_usd in config.toml is not an amount: {cap!r}")
+    if log and Path(os.path.normcase(os.path.abspath(log))) != Path(os.path.normcase(os.path.abspath(path))):
+        raise SharedLedgerError("config.toml sends the other programs' spending to a different usage log, so the month isn't shared")
+    return float(cap)
+
+
+def reserve_call(log_path: str | os.PathLike[str], row: dict, *, monthly_cap: float, append=None) -> str | None:
+    """Check both caps and write the call's intent row in one step. Returns why not, or None when it is written.
+    Raises only when the row itself can't be written, and then nothing may be sent either."""
+    reserve = row["cap_charge_usd"]
+    try:
+        with shared_ledger_lock(log_path):
+            current = month_ledger(log_path)
+            if current["status"] != "ok":
+                return "ledger reconciliation required; no call made"
+            spent = current["cap_charge_usd"]
+            if not spent + reserve <= monthly_cap:
+                return (f"monthly cap ${monthly_cap:.2f} would be exceeded "
+                        f"(${spent:.6f} charged + ${reserve:.6f} reserve); no call made")
+            cap, month = shared_cap(log_path), shared_month(log_path)
+            if not month + reserve <= cap:
+                return (f"shared monthly cap ${cap:.2f} would be exceeded by all programs together "
+                        f"(${month:.6f} counted + ${reserve:.6f} reserve); no call made")
+            (append or append_ledger_row)(log_path, row)
+            return None
+    except SharedLedgerError as exc:
+        return f"{exc}; no call made"
+
+
 @contextmanager
 def paid_ledger_lock(log_path: str | os.PathLike[str]):
-    """Serialize draft-stills paid check/call/append sequences on this PC.
+    """Keep a second draft-stills paid run from starting; held for the whole run.
 
-    Other credit programs do not yet participate in this lock; that cross-program
-    limitation remains explicit rather than claimed away.
+    The other credit programs share the short shared_ledger_lock instead.
     """
     path = Path(log_path)
     path.parent.mkdir(parents=True, exist_ok=True)

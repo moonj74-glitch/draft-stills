@@ -24,9 +24,11 @@ from .core import (DEFAULT_MODEL, DEFAULT_SIZE, GENERATIONS_URL, PRICE_PER_MTOK,
                    find_reference_images, image_prompts, load_shot_list, parse_image_response,
                    picture_problem,
                    require_priced_model, safe_filename)
-from .ledger import (append_ledger_row, month_ledger as read_month_ledger,
-                     month_spend as ledger_month_spend, paid_ledger_lock)
+from .ledger import (SharedLedgerError, append_ledger_row, month_ledger as read_month_ledger,
+                     month_spend as ledger_month_spend, paid_ledger_lock, reserve_call, shared_cap,
+                     shared_ledger_lock, shared_month)
 
+WINDOWS = os.name == "nt"
 KEY_ENV = "BACKGROUND_OPENAI_API_KEY"
 DEFAULT_MONTHLY_CAP = 20.0
 ESTIMATE_BASIS = "EXPLICIT_USER_CAP_RESERVE__NOT_PROVIDER_QUOTE__UPPER_BOUND_NOT_PROVEN"
@@ -60,13 +62,13 @@ def _safe_error(exc: Exception, key: str) -> str:
     return text[:1000]
 
 
-def _append_call_row(*, intent_id: str, shot: object, model: str, size: str, quality: str,
-                     usage: dict, reserve: float, actual: float | None, cap_charge: float,
-                     refs: list, event: str, estimate_exceeded: bool = False,
-                     error_type: str | None = None) -> None:
+def _call_row(*, intent_id: str, shot: object, model: str, size: str, quality: str,
+              usage: dict, reserve: float, actual: float | None, cap_charge: float,
+              refs: list, event: str, estimate_exceeded: bool = False,
+              error_type: str | None = None) -> dict:
     known = actual is not None
     pin, pout = PRICE_PER_MTOK.get(model, (None, None))
-    append_ledger_row(usage_log(), {
+    return {
         "time": dt.datetime.now().isoformat(timespec="seconds"),
         "program": "draft-stills", "item": f"shot {shot}", "event": event,
         "intent_id": intent_id, "model": model, "size": size, "quality": quality,
@@ -82,11 +84,35 @@ def _append_call_row(*, intent_id: str, shot: object, model: str, size: str, qua
                        "ACTUAL COST DO NOT KNOW; numeric reserve charged; reconciliation required"),
         "estimate_exceeded": bool(estimate_exceeded), "error_type": error_type,
         "endpoint": "images/edits" if refs else "images/generations",
-    })
+    }
+
+
+def _append_call_row(**facts) -> None:
+    """Write a call's outcome, so that no other program reads or writes the shared log at the same moment."""
+    with shared_ledger_lock(usage_log()):
+        append_ledger_row(usage_log(), _call_row(**facts))
+
+
+def _shared_report() -> dict:
+    """The month all programs share, for the preview. Reads only; a problem is reported, not raised."""
+    try:
+        return {"shared_month_counted_usd": shared_month(usage_log()), "shared_monthly_cap_usd": shared_cap(usage_log()),
+                "shared_month_status": "ok"}
+    except SharedLedgerError as exc:
+        return {"shared_month_counted_usd": None, "shared_monthly_cap_usd": None, "shared_month_status": str(exc)}
+
+
+def _move_new(source: Path, path: Path) -> None:
+    """Give a finished file its name in one step, never replacing a file that is already there."""
+    if WINDOWS:
+        os.rename(source, path)  # refuses an existing name on Windows, and works where hard links are not allowed
+    else:
+        os.link(source, path)  # rename would replace here; a link refuses
+        os.unlink(source)
 
 
 def _exclusive_bytes(path: Path, data: bytes) -> None:
-    """Publish complete bytes by atomic hard link; never expose a partial destination."""
+    """Publish complete bytes in one step; never expose a partial destination or replace a file."""
     descriptor, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     temp = Path(temp_name)
     try:
@@ -94,7 +120,7 @@ def _exclusive_bytes(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.link(temp, path)  # fails rather than replacing an existing destination
+        _move_new(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -105,7 +131,7 @@ def _write_manifest(path: Path, data: bytes) -> None:
         number = 1
         while (kept := path.with_name(f"{path.stem}-{number}{path.suffix}")).exists():
             number += 1
-        path.rename(kept)
+        _move_new(path, kept)
     _exclusive_bytes(path, data)
 
 
@@ -188,7 +214,7 @@ def main(argv=None) -> int:
         "month_prior_unresolved_cap_charge_usd": ledger["prior_unresolved_cap_charge_usd"],
         "month_estimated_usd": ledger["estimated_spend_usd"],
         "month_cap_charge_usd": ledger["cap_charge_usd"], "monthly_cap_usd": a.monthly_cap,
-        "ledger_status": ledger["status"],
+        "ledger_status": ledger["status"], **_shared_report(),
         "ledger_unknown_cap_entries": ledger["unknown_cap_entries"],
         "ledger_unknown_actual_entries": ledger["unknown_actual_entries"],
         "ledger_unreadable_entries": ledger["unreadable_entries"],
@@ -253,27 +279,19 @@ def main(argv=None) -> int:
                 skipped.append(pr["shot"])
                 continue
             dest = out_dir / _filename(pr)
-            current = read_month_ledger(usage_log())
-            if current["status"] != "ok":
-                failed.append({"shot": pr["shot"], "error": "ledger reconciliation required; no call made"})
-                break
-            spent = current["cap_charge_usd"]
-            if spent + reserve > a.monthly_cap:
-                failed.append({"shot": pr["shot"], "error": (
-                    f"monthly cap ${a.monthly_cap:.2f} would be exceeded "
-                    f"(${spent:.6f} charged + ${reserve:.6f} reserve); no call made")})
-                break
-
             intent_id = uuid.uuid4().hex
             try:
-                _append_call_row(
+                refused = reserve_call(usage_log(), _call_row(
                     intent_id=intent_id, shot=pr["shot"], model=a.model, size=a.size,
                     quality=a.quality, usage={}, reserve=reserve, actual=None,
                     cap_charge=reserve, refs=refs, event="image_call_intent",
-                )
+                ), monthly_cap=a.monthly_cap, append=append_ledger_row)
             except (OSError, ValueError) as exc:
                 failed.append({"shot": pr["shot"], "intent_id": intent_id,
                                "error": f"could not fsync call intent; no API call: {_safe_error(exc, key)}"})
+                break
+            if refused:
+                failed.append({"shot": pr["shot"], "error": refused})
                 break
 
             api_calls += 1

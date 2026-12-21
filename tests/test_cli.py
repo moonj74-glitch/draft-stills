@@ -2,6 +2,8 @@
 import base64
 import datetime as dt
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -297,7 +299,7 @@ def test_intent_append_failure_makes_no_provider_call(tmp_path, home, capsys, mo
     monkeypatch.setenv("BACKGROUND_OPENAI_API_KEY", "fake")
     calls = []
     monkeypatch.setattr(cli, "call_image_api", lambda *args: calls.append(args))
-    monkeypatch.setattr(cli, "_append_call_row", lambda **kwargs: (_ for _ in ()).throw(OSError("synthetic full")))
+    monkeypatch.setattr(cli, "append_ledger_row", lambda *args: (_ for _ in ()).throw(OSError("synthetic full")))
     rc = cli.main(paid_args(shot_file(tmp_path), tmp_path / "out", "--only", "1"))
     report = last_report(capsys)
     assert rc == 1 and calls == [] and report["api_calls"] == 0
@@ -353,12 +355,57 @@ def test_bad_time_is_flagged_not_silently_dropped(tmp_path):
     assert ledger["unknown_cap_entries"] == 1 and ledger["status"] == "RECONCILIATION_REQUIRED"
 
 
-def test_atomic_image_failure_leaves_no_partial_destination(tmp_path, monkeypatch):
+@pytest.fixture(params=["windows", "elsewhere"])
+def system(request, monkeypatch, tmp_path_factory):
+    """Publish files the way each system does. Off Windows, a stand-in gives rename Windows' refusal to replace."""
+    windows = request.param == "windows"
+    monkeypatch.setattr(cli, "WINDOWS", windows)
+    if windows:
+        real = os.rename
+        def rename(source, path):
+            if Path(path).exists():
+                raise FileExistsError(183, "Cannot create a file when that file already exists")
+            real(source, path)
+        monkeypatch.setattr(cli.os, "rename", rename)
+        monkeypatch.setattr(cli.os, "link", lambda *args: (_ for _ in ()).throw(PermissionError(5, "Access is denied")))
+    elif os.name == "nt":
+        probe = tmp_path_factory.mktemp("links") / "a"
+        probe.write_bytes(b"x")
+        try:
+            os.link(probe, probe.with_name("b"))
+        except OSError:
+            pytest.skip("hard links are not allowed here, and Windows does not use them")
+    return "rename" if windows else "link"
+
+
+def test_a_picture_is_published_whole_and_alone(tmp_path, system):
+    cli._exclusive_bytes(tmp_path / "candidate.png", b"whole")
+    assert [(p.name, p.read_bytes()) for p in tmp_path.iterdir()] == [("candidate.png", b"whole")]
+
+
+def test_an_existing_picture_is_never_replaced(tmp_path, system):
     dest = tmp_path / "candidate.png"
-    monkeypatch.setattr(cli.os, "link", lambda *args: (_ for _ in ()).throw(OSError("synthetic link failure")))
+    dest.write_bytes(b"approved")
+    with pytest.raises(FileExistsError):
+        cli._exclusive_bytes(dest, b"new")
+    assert dest.read_bytes() == b"approved" and [p.name for p in tmp_path.iterdir()] == ["candidate.png"]
+
+
+def test_atomic_image_failure_leaves_no_partial_destination(tmp_path, monkeypatch, system):
+    dest = tmp_path / "candidate.png"
+    monkeypatch.setattr(cli.os, system, lambda *args: (_ for _ in ()).throw(OSError("synthetic failure")))
     with pytest.raises(OSError):
         cli._exclusive_bytes(dest, b"partial")
     assert not dest.exists() and list(tmp_path.glob("*.tmp")) == []
+
+
+def test_replace_is_never_used(tmp_path, home, monkeypatch, system):
+    monkeypatch.setattr(cli.os, "replace", lambda *args: pytest.fail("os.replace overwrites"))
+    monkeypatch.setenv(cli.KEY_ENV, "fake")
+    monkeypatch.setattr(cli, "call_image_api", lambda *args: (PNG, USAGE))
+    for _ in range(2):
+        assert cli.main(paid_args(shot_file(tmp_path), tmp_path / "out")) == 0
+    assert (tmp_path / "out" / "run-manifest-1.json").is_file()
 
 
 def test_paid_ledger_lock_is_exclusive(tmp_path):

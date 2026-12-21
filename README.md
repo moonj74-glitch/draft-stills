@@ -96,8 +96,17 @@ rewrites the log or turns an estimate into a verified actual.
 Every call first fsyncs an `image_call_intent` row with a unique `intent_id` and positive
 reserve. Its completion row supersedes that intent. A crash between call and completion
 therefore leaves a blocking reserve/unknown actual rather than an invisible spend. A
-Draft-Stills-only inter-process lock serializes check/call/append sequences; other credit
-programs do not yet share that lock, so cross-program concurrency remains an open limit.
+Draft-Stills-only lock keeps a second paid run from starting.
+
+The month is shared with Shot List Maker and Sync Pitch Kit, which write to the same log. Before
+each image, Draft Stills takes the same short lock they use (`usage.jsonl.lock`), counts every
+program's logged spending and what the others have set aside for calls in progress
+(`usage.jsonl.reserved.json`), and writes its intent row before letting go. Both its own cap and
+the shared one (`monthly_cap_usd` under `[common]` in the `config.toml` beside the log, or $150)
+must have room. The others count the intent row at its reserve. A line, reservation file or config
+that can't be read, or a config that points the others at a different log, stops the paid run.
+The other two programs must be the versions that use this lock.
+
 Monetary values are not rounded to zero. Actual cost is recomputed from token usage and
 recorded/current prices rather than trusted from `cost_status` alone. Bad timestamps and
 unreadable rows are flagged, not silently dropped.
@@ -106,7 +115,8 @@ Resume filenames use the shot's original unfiltered source index, so changing `-
 does not re-pay an exact stable-name candidate. Any fuzzy legacy filename match,
 sanitized-stem collision, mixed-type shot-ID ambiguity, or orphaned `.tmp` from an
 interrupted write stops for manual review instead of misattributing a shot or paying again. Image bytes are published by
-atomic hard link; a handled write failure leaves no partial destination PNG.
+one step that never replaces a file (a rename on Windows, a hard link elsewhere); a handled
+write failure leaves no partial destination PNG.
 
 Unknown, partial, zero-without-usage, negative, or non-numeric usage is never treated as
 free. Unknown actuals and unreadable/unpriced legacy rows produce
@@ -124,9 +134,9 @@ run is part of the documentation or test workflow.
 
 - The live HTTP/multipart path and the provider's actual `usage` response shape are
   **DO NOT KNOW / UNVERIFIED**; tests use fake responses only.
-- Other credit programs do not participate in the Draft-Stills lock. A malformed shared
-  JSONL row can therefore block paid runs even when another program wrote it; this is a
-  deliberate fail-closed availability coupling, not a claim of cross-program locking.
+- Programs that write to the shared log without the shared lock are counted only once they
+  have logged a call. A malformed row blocks paid runs even when another program wrote it;
+  that is deliberate.
 - Intent completion is superseded across the whole log, including month boundaries. An
   unresolved prior-month intent carries a separate numeric reserve and blocks the next
   month with `RECONCILIATION_REQUIRED`; it is not forgotten or silently added to the new
