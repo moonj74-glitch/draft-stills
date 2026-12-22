@@ -116,3 +116,12 @@ def test_a_preview_while_another_program_finishes_never_misses_its_call(tmp_path
     monkeypatch.setattr(ledger, "_read_text_fail_closed", between)
     assert ledger.shared_month(log) == pytest.approx(1.9)
     assert ledger.shared_month(log) == pytest.approx(0.9)
+
+
+def test_the_first_draft_stills_zero_is_not_a_free_call_in_the_shared_month(tmp_path):
+    log = tmp_path / "usage.jsonl"
+    log.write_bytes(line(program="draft-stills", cost_usd=0.0, cost_basis="provider dashboard"))
+    with pytest.raises(ledger.SharedLedgerError):
+        ledger.shared_month(log)
+    log.write_bytes(line(program="sync-pitch-kit", cost_usd=0.0))  # another program's $0.00 is a free call
+    assert ledger.shared_month(log) == 0

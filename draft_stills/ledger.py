@@ -367,7 +367,11 @@ def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> 
                 continue
             try:
                 row = _parse(raw)
-                given = [row[key] for key in ("cost_usd", "cap_charge_usd") if row.get(key) is not None]
+                keys = ("cost_usd", "cap_charge_usd")
+                cost = row.get("cost_usd")
+                if row.get("program") == "draft-stills" and type(cost) in (int, float) and cost == 0:
+                    keys = ("cap_charge_usd",)  # the first Draft Stills' $0.00 meant no price, not a free call
+                given = [row[key] for key in keys if row.get(key) is not None]
                 if not given and row.get("estimated_cost_usd") is not None:
                     given = [row["estimated_cost_usd"]]
                 amounts = [_number(value) for value in given]
