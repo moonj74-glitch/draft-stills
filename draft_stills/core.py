@@ -21,9 +21,13 @@ def load_shot_list(path: Path) -> dict:
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"{Path(path).name} has a typo or is cut short near line {exc.lineno}: {exc.msg}") from exc
+    except RecursionError:
+        raise ValueError(f"{Path(path).name} is not a shot list: it is nested too deeply to read") from None
     shot_list = data.get("shot_list", data) if isinstance(data, dict) else data
     if not isinstance(shot_list, dict) or not isinstance(shot_list.get("sections"), list):
         raise ValueError(f"{Path(path).name} is not a shot list: it has no sections")
+    if shot_list.get("song_title") is not None and not isinstance(shot_list["song_title"], str):
+        raise ValueError(f"{Path(path).name}: the song title should be text")
     seen: set[str] = set()
     for number, section in enumerate(shot_list["sections"], 1):
         shots = section.get("shots") if isinstance(section, dict) else None
