@@ -111,18 +111,29 @@ def _move_new(source: Path, path: Path) -> None:
         os.unlink(source)
 
 
-def _exclusive_bytes(path: Path, data: bytes) -> None:
-    """Publish complete bytes in one step; never expose a partial destination or replace a file."""
+def _exclusive_bytes(path: Path, data: bytes, paid: bool = False) -> None:
+    """Publish complete bytes in one step; never expose a partial destination or replace a file.
+
+    paid: when the whole picture is on disk but can't take its name, keep the .tmp copy and say so. Its ending
+    stops a later run from paying for this shot again unseen.
+    """
     descriptor, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     temp = Path(temp_name)
+    keep = False
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        keep = paid
         _move_new(temp, path)
+    except OSError as exc:
+        if keep:
+            raise OSError(f"{exc}; the paid picture is kept as {temp.name}") from exc
+        raise
     finally:
-        temp.unlink(missing_ok=True)
+        if not keep:
+            temp.unlink(missing_ok=True)
 
 
 def _write_manifest(path: Path, data: bytes) -> None:
@@ -346,10 +357,10 @@ def main(argv=None) -> int:
             try:
                 if problem:
                     # It was paid for, so keep it; the .tmp ending stops a later run from paying for this shot again unseen
-                    _exclusive_bytes(dest.with_name(dest.name + ".unusable.tmp"), png)
+                    _exclusive_bytes(dest.with_name(dest.name + ".unusable.tmp"), png, paid=True)
                     output_error = f"{problem}; what it sent is kept as {dest.name}.unusable.tmp"
                 else:
-                    _exclusive_bytes(dest, png)
+                    _exclusive_bytes(dest, png, paid=True)
             except OSError as exc:
                 output_error = _safe_error(exc, key)
             if not output_error:

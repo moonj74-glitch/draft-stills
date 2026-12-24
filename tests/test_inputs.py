@@ -91,3 +91,19 @@ def test_the_paid_run_is_still_blocked_for_the_default_model(tmp_path, home, cal
     with pytest.raises(ValueError, match="PAID RUN BLOCKED"):
         cli.main(args)
     assert calls == []
+
+
+def test_a_paid_picture_that_cannot_take_its_name_is_kept(tmp_path, home, calls, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "call_image_api", lambda prompt, *a: calls.append(prompt) or (PNG, dict(USAGE)))
+    real, out = cli._move_new, tmp_path / "out"
+
+    def locked(source, path):
+        if path.suffix == ".png":
+            raise PermissionError(13, "in use by another program")
+        real(source, path)
+    monkeypatch.setattr(cli, "_move_new", locked)
+    assert cli.main(paid_args(shot_file(tmp_path), out)) == 1
+    kept, = out.glob("001_1.png.*.tmp")
+    assert kept.read_bytes() == PNG and kept.name in last_report(capsys)["failed"][0]["error"]
+    monkeypatch.setattr(cli, "_move_new", real)
+    assert cli.main(paid_args(shot_file(tmp_path), out)) == 1 and len(calls) == 1  # never bought again unseen
