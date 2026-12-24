@@ -387,7 +387,7 @@ def test_an_existing_picture_is_never_replaced(tmp_path, system):
     dest = tmp_path / "candidate.png"
     dest.write_bytes(b"approved")
     with pytest.raises(FileExistsError):
-        cli._exclusive_bytes(dest, b"new")
+        cli._exclusive_bytes(dest, b"new", paid=False)
     assert dest.read_bytes() == b"approved" and [p.name for p in tmp_path.iterdir()] == ["candidate.png"]
 
 
@@ -395,7 +395,7 @@ def test_atomic_image_failure_leaves_no_partial_destination(tmp_path, monkeypatc
     dest = tmp_path / "candidate.png"
     monkeypatch.setattr(cli.os, system, lambda *args: (_ for _ in ()).throw(OSError("synthetic failure")))
     with pytest.raises(OSError):
-        cli._exclusive_bytes(dest, b"partial")
+        cli._exclusive_bytes(dest, b"partial", paid=False)
     assert not dest.exists() and list(tmp_path.glob("*.tmp")) == []
 
 
