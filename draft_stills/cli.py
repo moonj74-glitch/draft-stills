@@ -429,5 +429,29 @@ def main(argv=None) -> int:
         return 0 if not failed else 1
 
 
+def why(exc) -> str:
+    """The reason a run could not go on, in one plain line."""
+    if isinstance(exc, FileNotFoundError):
+        return f"cannot find {exc.filename or exc}. Check the name and that its folder exists."
+    if isinstance(exc, FileExistsError):
+        return f"{exc.filename or exc} is already there. Nothing was written over it; choose a new name."
+    if isinstance(exc, PermissionError):
+        return f"Windows will not let this program open {exc.filename or exc}. It may be open in another program."
+    if isinstance(exc, UnicodeDecodeError):
+        return "a file it was given is not plain text (UTF-8)."
+    if isinstance(exc, json.JSONDecodeError):
+        return f"a file it was given is empty or is not a finished list (JSON): {exc}"
+    return str(exc) or type(exc).__name__
+
+
+def run(argv=None) -> int:
+    """What people start: a wrong folder, name or file ends in one plain sentence, not a wall of code."""
+    try:
+        return main(argv)
+    except (ValueError, OSError) as exc:
+        print(f"draft-stills stopped: {why(exc)}", file=sys.stderr)
+        return 2
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())

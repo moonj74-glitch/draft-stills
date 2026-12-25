@@ -19,7 +19,7 @@ dependencies = ["local-tape-transcriber==0.1.0"]
 dev = ["pytest>=9.0"]
 
 [project.scripts]
-draft-stills = "draft_stills.cli:main"
+draft-stills = "draft_stills.cli:run"
 
 [tool.setuptools]
 packages = ["draft_stills"]
