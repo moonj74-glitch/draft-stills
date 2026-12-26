@@ -21,7 +21,7 @@ from pathlib import Path
 
 import transcriber as t  # installed shared dependency: approved-path rules
 
-from .core import (DEFAULT_MODEL, DEFAULT_SIZE, GENERATIONS_URL, PRICE_PER_MTOK, VALID_SIZES,
+from .core import (DEFAULT_MODEL, DEFAULT_SIZE, GENERATIONS_URL, MIN_TRACKABLE_USD, PRICE_PER_MTOK, VALID_SIZES,
                    animation_handoff, build_edit_body, build_request_body, cost_from_usage, estimated_image_cost,
                    find_reference_images, image_prompts, load_shot_list, parse_image_response,
                    picture_problem,
@@ -376,7 +376,7 @@ def main(argv=None) -> int:
                     _append_call_row(
                         intent_id=intent_id, shot=pr["shot"], model=a.model, size=a.size,
                         quality=a.quality, usage={}, reserve=reserve, actual=None,
-                        cap_charge=reserve, refs=refs, event="image_call_not_made" if free else "image_call_failed",
+                        cap_charge=MIN_TRACKABLE_USD if free else reserve, refs=refs, event="image_call_not_made" if free else "image_call_failed",
                         error_type=type(exc).__name__,
                     )
                 except (OSError, ValueError) as ledger_exc:

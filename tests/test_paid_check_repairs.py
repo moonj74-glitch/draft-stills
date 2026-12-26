@@ -53,6 +53,7 @@ def test_a_call_that_made_no_picture_does_not_block_the_next_run(tmp_path, home,
     assert "nothing was charged" in str(last_report(capsys))
     month = ledger.month_ledger(cli.usage_log())
     assert month["status"] == "ok" and month["cap_charge_usd"] == 0
+    assert ledger.shared_month(cli.usage_log()) < 0.000001
     assert not list(out.glob("*.tmp"))
     monkeypatch.setattr(cli, "call_image_api", lambda *a, **k: (PNG, USAGE))
     assert cli.main(paid_args(shots, out)) == 0
