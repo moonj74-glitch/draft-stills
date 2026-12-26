@@ -102,7 +102,7 @@ def test_unknown_model_price_blocks_before_folder_or_call(tmp_path, home, monkey
     out = tmp_path / "out"
     with pytest.raises(ValueError, match="PAID RUN BLOCKED"):
         cli.main(["--shotlist", str(shot_file(tmp_path)), "--output", str(out), "--run",
-                  "--estimate-per-image-usd", "0.25"])
+                  "--model", "gpt-image-2", "--estimate-per-image-usd", "0.25"])
     assert calls == [] and not out.exists()
 
 

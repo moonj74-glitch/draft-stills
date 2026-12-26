@@ -106,6 +106,14 @@ class CoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "retired"):
             require_priced_model("gpt-image-1")
 
+    def test_default_model_is_priced_and_input_is_never_undercounted(self):
+        self.assertEqual(require_priced_model(core.DEFAULT_MODEL), (8.0, 30.0))
+        # One high 1536x1024 picture: OpenAI lists 1,372 output tokens, $0.04116, before input.
+        cost = cost_from_usage(core.DEFAULT_MODEL, {"input_tokens": 0, "output_tokens": 1372})
+        self.assertAlmostEqual(cost, 0.04116)
+        with_text = cost_from_usage(core.DEFAULT_MODEL, {"input_tokens": 1000, "output_tokens": 1372})
+        self.assertGreaterEqual(with_text, 0.04116 + 1000 * 5 / 1_000_000)
+
     def test_zero_price_is_rejected_before_a_call(self):
         with mock.patch.dict(core.PRICE_PER_MTOK, {"zero-price": (0.0, 1.0)}):
             with self.assertRaisesRegex(ValueError, "invalid"):

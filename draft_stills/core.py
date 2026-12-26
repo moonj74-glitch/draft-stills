@@ -99,19 +99,20 @@ def safe_filename(shot, index: int) -> str:
     return f"{index:03d}_{n}.png"
 
 
-# Verified against developers.openai.com on 2026-12-18 (see README):
-# gpt-image-1 was shut down 2026-10-23; current image models are gpt-image-2 /
-# gpt-image-2.5-* . Standard size values for image models: 1024x1024, 1536x1024,
+# Verified against developers.openai.com on 2026-12-26 (see README):
+# gpt-image-1 was shut down 2026-10-23, and gpt-image-2 shuts down 2027-02-10; OpenAI
+# names gpt-image-2.6-sunburst / -flare instead. Standard size values: 1024x1024, 1536x1024,
 # 1024x1536 (1792x1024 was a gpt-image-1-only size and is NOT valid now).
-DEFAULT_MODEL = "gpt-image-2"
+DEFAULT_MODEL = "gpt-image-2.6-sunburst"
 VALID_SIZES = ("1024x1024", "1536x1024", "1024x1536")
 DEFAULT_SIZE = "1536x1024"  # landscape, valid on all current image models
 
-# Token prices per 1M tokens. gpt-image-1 historical: $8 in / $32 out
-# (developers.openai.com, 2026-12), but that model is retired and may not be run.
-# gpt-image-2 price: DO NOT KNOW as of 2026-12-18. Paid calls fail closed until
-# a verified numeric price is added; an assumed $0.25 is NOT an upper bound.
-PRICE_PER_MTOK = {"gpt-image-1": (8.0, 32.0)}
+# Token prices per 1M tokens (input, output), developers.openai.com/api/docs/pricing, 2026-12-26.
+# gpt-image-1 is retired and kept only to read old log lines. Any other model fails closed.
+# shortcut: input is $5 for text and $8 for pictures; all of it is counted at $8, so a cost is never
+# too low. Split it by input_tokens_details once a real response has shown that field.
+PRICE_PER_MTOK = {"gpt-image-1": (8.0, 32.0),
+                  "gpt-image-2.6-sunburst": (8.0, 30.0), "gpt-image-2.6-flare": (8.0, 30.0)}
 RETIRED_MODELS = {"gpt-image-1"}
 MIN_TRACKABLE_USD = 1e-9  # engineering floor, not a price; avoids float underflow at cap totals
 

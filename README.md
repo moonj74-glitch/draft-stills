@@ -27,7 +27,7 @@ hack. Its `LOCAL_TAPE_TRANSCRIBER_ROOT`, `LOCAL_TAPE_TRANSCRIBER_MODEL`, and
 
 ```
 draft-stills --shotlist 'C:\...\Song - Shot List.json' --output 'C:\...\Draft Stills'                 # preview
-draft-stills ... --model 'gpt-image-2' --quality 'high'                                             # preview flags
+draft-stills ... --model 'gpt-image-2.6-flare' --quality 'high'                                     # preview flags
 draft-stills ... --only 3 5 7                                                                       # selected shots
 draft-stills ... --run --estimate-per-image-usd 0.25                                                 # syntax example only
 ```
@@ -49,7 +49,7 @@ pictures. What the service sends back is only saved as a candidate if it is one 
 
 | Flag | Current behavior |
 |---|---|
-| `--model` | Default `gpt-image-2`. The value is sent to the API. A paid call is refused if the model is retired or its numeric token price is not present and verified in `draft_stills/core.py`. |
+| `--model` | Default `gpt-image-2.6-sunburst`; `gpt-image-2.6-flare` is the faster one at the same price. The value is sent to the API. A paid call is refused if the model is retired or its numeric token price is not present and verified in `draft_stills/core.py`. |
 | `--quality` | `low`, `medium`, `high`, or `auto`; default `medium`. Sent in both generation and edit requests. |
 | `--size` | `1024x1024`, `1536x1024` (default), or `1024x1536`. |
 | `--estimate-per-image-usd` | Jason's explicit positive numeric cap reserve per image. Required for `--run`; optional in preview. It is not a provider quote or proven upper bound. |
@@ -128,9 +128,13 @@ verified actual cost exceeds reserve, the higher actual amount is logged and the
 before another call. These gates do not prove that a user-supplied reserve is an upper
 bound; they prevent silent undercounting and make any excess visible.
 
-The default `gpt-image-2` price is currently **DO NOT KNOW**, so its paid calls are
-blocked until an officially verified numeric price is added and Jason approves. No paid
-run is part of the documentation or test workflow.
+The two priced models, `gpt-image-2.6-sunburst` and `gpt-image-2.6-flare`, cost $30 per
+million output tokens, $8 per million picture input tokens and $5 per million text input
+tokens (OpenAI's pricing page, read 2026-12-26). One 1536x1024 picture is about $0.034 at
+medium and $0.041 at high, before input. All input is counted at $8, so a logged cost can be
+slightly too high and never too low. `gpt-image-2` has no price here on purpose: OpenAI shuts
+it down on 2027-02-10. A paid run still needs Jason's approval. No paid run is part of the
+documentation or test workflow.
 
 ## Remaining limits
 

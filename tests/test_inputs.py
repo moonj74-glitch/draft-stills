@@ -86,8 +86,8 @@ def test_a_second_run_keeps_the_first_record(tmp_path, home, calls, capsys):
     assert last_report(capsys)["skipped_existing"] == [1, 3] and len(calls) == 2
 
 
-def test_the_paid_run_is_still_blocked_for_the_default_model(tmp_path, home, calls):
-    args = [a for a in paid_args(shot_file(tmp_path), tmp_path / "out") if a not in ("--model", "test-image")]
+def test_the_paid_run_is_still_blocked_for_a_model_with_no_price(tmp_path, home, calls):
+    args = ["gpt-image-2" if a == "test-image" else a for a in paid_args(shot_file(tmp_path), tmp_path / "out")]
     with pytest.raises(ValueError, match="PAID RUN BLOCKED"):
         cli.main(args)
     assert calls == []
