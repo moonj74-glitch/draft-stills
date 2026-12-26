@@ -42,8 +42,8 @@ def test_a_name_too_long_for_windows_is_told_before_the_call(tmp_path, home, key
 
 
 @pytest.mark.parametrize("error", [http(401), http(429), http(400, b'{"error": {"code": "invalid_size"}}'),
-                                   urllib.error.URLError(socket.gaierror(11001, "offline")), FileNotFoundError("reference.png")],
-                         ids=["wrong key", "too many", "bad request", "offline", "no reference"])
+                                   urllib.error.URLError(socket.gaierror(11001, "offline")), FileNotFoundError("reference.png"), IsADirectoryError("reference.png")],
+                         ids=["wrong key", "too many", "bad request", "offline", "no reference", "a folder"])
 def test_a_call_that_made_no_picture_does_not_block_the_next_run(tmp_path, home, key, monkeypatch, capsys, error):
     def fail(*_a, **_k):
         raise error
@@ -87,3 +87,22 @@ def test_only_a_leftover_with_something_in_it_stops_a_shot(tmp_path, held, stops
     pr = {"shot": 1, "prompt": "x", "source_index": 1}
     (tmp_path / (cli._filename(pr) + ".abc12345.tmp")).write_bytes(held)
     assert bool(cli._existing_candidate(tmp_path, pr)[1]) == stops
+
+
+def test_a_held_leftover_does_not_hide_that_nothing_was_charged(tmp_path, home, key, monkeypatch, capsys):
+    from pathlib import Path
+    shots, out = shot_file(tmp_path), tmp_path / "out"
+    real = Path.unlink
+
+    def held(self, **k):
+        if ".png." in self.name:
+            raise PermissionError(13, "in use")
+        return real(self, **k)
+
+    def fail(*_a, **_k):
+        monkeypatch.setattr(Path, "unlink", held)
+        raise http(401)
+    monkeypatch.setattr(cli, "call_image_api", fail)
+    assert cli.main(paid_args(shots, out)) != 0
+    assert "nothing was charged" in str(last_report(capsys))
+    assert ledger.month_ledger(cli.usage_log())["status"] == "ok"

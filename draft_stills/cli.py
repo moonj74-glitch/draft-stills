@@ -73,7 +73,7 @@ def _nothing_made(exc: Exception) -> bool:
         return exc.code in (401, 403, 404, 429)
     if isinstance(exc, urllib.error.URLError):
         return isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError))
-    return isinstance(exc, (FileNotFoundError, PermissionError))  # a reference picture, read before anything is sent
+    return isinstance(exc, (FileNotFoundError, PermissionError, IsADirectoryError))  # a reference picture, read before anything is sent
 
 
 def _safe_error(exc: Exception, key: str) -> str:
@@ -361,7 +361,10 @@ def main(argv=None) -> int:
             try:
                 png, usage = call_image_api(prompt, key, a.size, refs, a.model, a.quality)
             except BaseException as exc:
-                temp.unlink(missing_ok=True)
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass  # held by another program; what the call cost is still written down below
                 if not isinstance(exc, Exception):  # Ctrl-C: the intent row already holds the possible charge
                     raise
                 free = _nothing_made(exc)
