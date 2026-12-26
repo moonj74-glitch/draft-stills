@@ -60,10 +60,29 @@ def test_a_call_that_made_no_picture_does_not_block_the_next_run(tmp_path, home,
 
 
 @pytest.mark.parametrize("error", [http(500), http(400, b'{"error": {"code": "moderation_blocked"}}'), TimeoutError("slow"),
-                                   urllib.error.URLError(TimeoutError("slow"))], ids=["server", "refused picture", "slow", "slow start"])
+                                   http(400, b'{"error": {"code": "content_policy_violation"}}'), http(400, b""), http(400, b'{"error": {"code": null}}'),
+                                   urllib.error.URLError(TimeoutError("slow"))],
+                         ids=["server", "refused picture", "slow", "refused in other words", "empty answer", "no reason given", "slow start"])
 def test_a_call_that_may_have_cost_money_still_blocks(tmp_path, home, key, monkeypatch, capsys, error):
     def fail(*_a, **_k):
         raise error
     monkeypatch.setattr(cli, "call_image_api", fail)
     cli.main(paid_args(shot_file(tmp_path), tmp_path / "out"))
     assert ledger.month_ledger(cli.usage_log())["status"] == "RECONCILIATION_REQUIRED"
+
+
+def test_stopping_during_the_call_leaves_nothing_in_the_folder(tmp_path, home, key, monkeypatch, capsys):
+    def stop(*_a, **_k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "call_image_api", stop)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(paid_args(shot_file(tmp_path), tmp_path / "out"))
+    assert not list((tmp_path / "out").glob("*.tmp"))
+    assert ledger.month_ledger(cli.usage_log())["status"] == "RECONCILIATION_REQUIRED"
+
+
+@pytest.mark.parametrize("held, stops", [(b"", False), (b"half a picture", True)])
+def test_only_a_leftover_with_something_in_it_stops_a_shot(tmp_path, held, stops):
+    pr = {"shot": 1, "prompt": "x", "source_index": 1}
+    (tmp_path / (cli._filename(pr) + ".abc12345.tmp")).write_bytes(held)
+    assert bool(cli._existing_candidate(tmp_path, pr)[1]) == stops

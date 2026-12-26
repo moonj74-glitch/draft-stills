@@ -57,12 +57,17 @@ def call_image_api(prompt: str, key: str, size: str, refs: list = None,
         return parse_image_response(json.loads(res.read().decode("utf-8")))
 
 
+# The service's own names for a request it turned down before drawing anything.
+TURNED_DOWN = {"billing_hard_limit_reached", "invalid_image_file", "invalid_image_format", "invalid_model", "invalid_size", "invalid_type",
+               "invalid_value", "missing_required_parameter", "model_not_found", "unknown_parameter"}
+
+
 def _nothing_made(exc: Exception) -> bool:
     """True only when the error proves that no picture was made, so nothing can have been charged."""
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code == 400:  # a picture can be refused after it was made, and that refusal is a 400 too
             try:
-                return b"moderation" not in exc.read().lower()
+                return json.loads(exc.read())["error"]["code"] in TURNED_DOWN
             except Exception:
                 return False
         return exc.code in (401, 403, 404, 429)
@@ -184,7 +189,9 @@ def _existing_candidate(out_dir: Path, prompt: dict) -> tuple[Path | None, str |
     # A kill can leave a complete temp before the hard link. Never ignore it and
     # pay again; preserve it for manual comparison/recovery.
     temp_pattern = re.compile(r"^\d+_" + re.escape(stem) + r"\.png\..+\.tmp$", re.IGNORECASE)
-    temps = sorted(path for path in out_dir.iterdir() if path.is_file() and temp_pattern.match(path.name))
+    # An empty one was only made to prove the folder takes the name, unless it is marked as an answer already paid for.
+    temps = sorted(path for path in out_dir.iterdir() if path.is_file() and temp_pattern.match(path.name)
+                   and (path.stat().st_size or path.name.endswith(".unusable.tmp")))
     if temps:
         return temps[0], f"interrupted image temp exists for shot {prompt['shot']}: {temps[0].name}; manual review required"
     pattern = re.compile(r"^\d+_" + re.escape(stem) + r"\.png$", re.IGNORECASE)
@@ -353,8 +360,10 @@ def main(argv=None) -> int:
                 prompt += " Match the attached reference image(s) in style, palette, framing and character design."
             try:
                 png, usage = call_image_api(prompt, key, a.size, refs, a.model, a.quality)
-            except Exception as exc:
+            except BaseException as exc:
                 temp.unlink(missing_ok=True)
+                if not isinstance(exc, Exception):  # Ctrl-C: the intent row already holds the possible charge
+                    raise
                 free = _nothing_made(exc)
                 if free:
                     run_estimated -= reserve
