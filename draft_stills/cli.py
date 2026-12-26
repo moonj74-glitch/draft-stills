@@ -12,7 +12,9 @@ import math
 import os
 import re
 import sys
+import socket
 import tempfile
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -55,6 +57,20 @@ def call_image_api(prompt: str, key: str, size: str, refs: list = None,
         return parse_image_response(json.loads(res.read().decode("utf-8")))
 
 
+def _nothing_made(exc: Exception) -> bool:
+    """True only when the error proves that no picture was made, so nothing can have been charged."""
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 400:  # a picture can be refused after it was made, and that refusal is a 400 too
+            try:
+                return b"moderation" not in exc.read().lower()
+            except Exception:
+                return False
+        return exc.code in (401, 403, 404, 429)
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError))
+    return isinstance(exc, (FileNotFoundError, PermissionError))  # a reference picture, read before anything is sent
+
+
 def _safe_error(exc: Exception, key: str) -> str:
     text = str(exc) or type(exc).__name__
     if key:
@@ -78,8 +94,10 @@ def _call_row(*, intent_id: str, shot: object, model: str, size: str, quality: s
         "cost_usd": actual if known else None,
         "estimated_cost_usd": reserve, "cap_charge_usd": cap_charge,
         "cost_status": ("pending__call_intent" if event == "image_call_intent" else
+                        "no_charge__call_not_made" if event == "image_call_not_made" else
                         "actual__price_known" if known else "unknown_actual__reserve_only"),
         "cost_basis": ("WRITE-AHEAD RESERVE; completion required" if event == "image_call_intent" else
+                       "NO PICTURE WAS MADE; nothing charged" if event == "image_call_not_made" else
                        "usage tokens x recorded model price" if known else
                        "ACTUAL COST DO NOT KNOW; numeric reserve charged; reconciliation required"),
         "estimate_exceeded": bool(estimate_exceeded), "error_type": error_type,
@@ -111,17 +129,23 @@ def _move_new(source: Path, path: Path) -> None:
         os.unlink(source)
 
 
-def _exclusive_bytes(path: Path, data: bytes, paid: bool = True) -> None:
+def _temp_for(path: Path) -> Path:
+    """An empty file beside path for its bytes. Made before a paid call, so a folder that can't take it costs nothing."""
+    descriptor, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    os.close(descriptor)
+    return Path(name)
+
+
+def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: Path | None = None) -> None:
     """Publish complete bytes in one step; never expose a partial destination or replace a file.
 
     paid: when the whole picture is on disk but can't take its name, keep the .tmp copy and say so. Its ending
     stops a later run from paying for this shot again unseen.
     """
-    descriptor, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    temp = Path(temp_name)
+    temp = temp or _temp_for(path)
     keep = False
     try:
-        with os.fdopen(descriptor, "wb") as handle:
+        with open(temp, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -302,16 +326,23 @@ def main(argv=None) -> int:
             dest = out_dir / _filename(pr)
             intent_id = uuid.uuid4().hex
             try:
+                temp = _temp_for(dest)
+            except OSError as exc:
+                failed.append({"shot": pr["shot"], "error": f"the picture could not be saved in this folder; no API call: {_safe_error(exc, key)}"})
+                break
+            try:
                 refused = reserve_call(usage_log(), _call_row(
                     intent_id=intent_id, shot=pr["shot"], model=a.model, size=a.size,
                     quality=a.quality, usage={}, reserve=reserve, actual=None,
                     cap_charge=reserve, refs=refs, event="image_call_intent",
                 ), monthly_cap=a.monthly_cap, append=append_ledger_row)
             except (OSError, ValueError) as exc:
+                temp.unlink(missing_ok=True)
                 failed.append({"shot": pr["shot"], "intent_id": intent_id,
                                "error": f"could not fsync call intent; no API call: {_safe_error(exc, key)}"})
                 break
             if refused:
+                temp.unlink(missing_ok=True)
                 failed.append({"shot": pr["shot"], "error": refused})
                 break
 
@@ -323,15 +354,20 @@ def main(argv=None) -> int:
             try:
                 png, usage = call_image_api(prompt, key, a.size, refs, a.model, a.quality)
             except Exception as exc:
-                unpriced_api_calls += 1
-                run_cap_charge += reserve
-                spent += reserve
+                temp.unlink(missing_ok=True)
+                free = _nothing_made(exc)
+                if free:
+                    run_estimated -= reserve
+                else:
+                    unpriced_api_calls += 1
+                    run_cap_charge += reserve
+                    spent += reserve
                 completion_error = None
                 try:
                     _append_call_row(
                         intent_id=intent_id, shot=pr["shot"], model=a.model, size=a.size,
                         quality=a.quality, usage={}, reserve=reserve, actual=None,
-                        cap_charge=reserve, refs=refs, event="image_call_failed",
+                        cap_charge=reserve, refs=refs, event="image_call_not_made" if free else "image_call_failed",
                         error_type=type(exc).__name__,
                     )
                 except (OSError, ValueError) as ledger_exc:
@@ -339,7 +375,8 @@ def main(argv=None) -> int:
                     completion_error = _safe_error(ledger_exc, key)
                 message = _safe_error(exc, key)
                 failed.append({"shot": pr["shot"], "intent_id": intent_id,
-                               "error": message + "; actual cost unknown; stopping" +
+                               "error": message + ("; no picture was made and nothing was charged; stopping" if free else
+                                                   "; actual cost unknown; stopping") +
                                          (f"; completion append failed: {completion_error}" if completion_error else "")})
                 break
 
@@ -357,10 +394,10 @@ def main(argv=None) -> int:
             try:
                 if problem:
                     # It was paid for, so keep it; the .tmp ending stops a later run from paying for this shot again unseen
-                    _exclusive_bytes(dest.with_name(dest.name + ".unusable.tmp"), png)
+                    _exclusive_bytes(dest.with_name(dest.name + ".unusable.tmp"), png, temp=temp)
                     output_error = f"{problem}; what it sent is kept as {dest.name}.unusable.tmp"
                 else:
-                    _exclusive_bytes(dest, png)
+                    _exclusive_bytes(dest, png, temp=temp)
             except OSError as exc:
                 output_error = _safe_error(exc, key)
             if not output_error:

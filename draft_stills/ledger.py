@@ -178,6 +178,8 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
         intent = row.get("intent_id")
         key = ("intent", intent) if isinstance(intent, str) and intent.strip() else ("row", index)
         latest[key] = (index, row, parsed)
+    # A call that made no picture cost nothing. The shared month still counts its reserve, as the other programs do.
+    latest = {key: entry for key, entry in latest.items() if entry[1].get("event") != "image_call_not_made"}
     current = [(index, row) for index, row, parsed in latest.values()
                if parsed.strftime("%Y-%m") == month]
     prior = [(index, row) for index, row, parsed in latest.values()
