@@ -207,7 +207,8 @@ def _other_song(out_dir: Path, title: str | None, shotlist: Path) -> str | None:
     for path in out_dir.glob("run-manifest*.json"):
         try:
             old = json.loads(path.read_text(encoding="utf-8"))
-            if old["generated_files"] and old["song_title"] != title and old["shotlist"] != str(shotlist):
+            if (old["generated_files"] or old["skipped_existing"]) and old["song_title"] != title and (
+                    old["song_title"] and title or old["shotlist"] != str(shotlist)):  # a title added later is no other song
                 return str(old["song_title"] or old["shotlist"])
         except (OSError, ValueError, KeyError, TypeError):
             pass  # no record, or one from before the title was written down

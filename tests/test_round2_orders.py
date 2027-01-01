@@ -86,3 +86,15 @@ def test_different_project_same_number_not_reused(order, tmp_path):
         {"shots": [{"shot": 1, "image_prompt": "ocean"}]}
     ]}), encoding="utf-8")
     assert cli.main(paid_args(other, tmp_path / "out")) != 0
+
+
+def test_same_list_file_with_another_title_is_another_song(order, tmp_path):
+    """Found by GPT. Added by the Claude Code PC seat."""
+    _, calls = order
+    path = tmp_path / "list.json"
+
+    def run(title):
+        path.write_text(json.dumps({**({"song_title": title} if title else {}), "sections": [
+            {"shots": [{"shot": 1, "image_prompt": "forest"}]}]}), encoding="utf-8")
+        return cli.main(paid_args(path, tmp_path / "out"))
+    assert run(None) == 0 and run("Forest") == 0 and run("Ocean") != 0 and len(calls) == 1
