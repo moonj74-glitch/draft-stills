@@ -40,10 +40,11 @@ def load_shot_list(path: Path) -> dict:
             label = shot.get("shot")
             if isinstance(label, bool) or not isinstance(label, (int, str)) or not str(label).strip():
                 raise ValueError(f"section {number} has a shot without a number")
-            if str(label) in seen:
+            name = unicodedata.normalize("NFC", str(label))  # an accent typed two ways is one shot
+            if name in seen:
                 # Results are recorded by shot number, so two shots with one number can't be told apart
                 raise ValueError(f"two shots are numbered {label}; renumber the shot list first")
-            seen.add(str(label))
+            seen.add(name)
             for key in ("image_prompt", "end_frame_prompt", "motion_prompt"):
                 if shot.get(key) is not None and not isinstance(shot[key], str):
                     raise ValueError(f"shot {label}: {key} should be text")

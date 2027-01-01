@@ -159,7 +159,10 @@ def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: Path | No
             os.fsync(handle.fileno())
         _move_new(temp, path)
     except OSError as exc:
-        keep = paid and temp.exists() and temp.stat().st_size > 0
+        keep = paid and temp.exists()
+        if keep and not temp.stat().st_size:  # not one byte could be written: the name alone must stop a second order
+            temp = temp.rename(temp.with_name(temp.name[:-4] + ".unusable.tmp"))
+            raise OSError(f"{exc}; nothing of the paid picture could be saved. {temp.name} stops a second order") from exc
         if keep:
             raise OSError(f"{exc}; the paid picture is kept as {temp.name}") from exc
         raise
@@ -193,6 +196,22 @@ def _made_for(out_dir: Path) -> dict:
         except (OSError, ValueError, KeyError, TypeError):
             pass  # no record: the name alone decides, as before
     return made
+
+
+def _same(one: object, other: object) -> bool:
+    return unicodedata.normalize("NFC", str(one)) == unicodedata.normalize("NFC", str(other))
+
+
+def _other_song(out_dir: Path, title: str | None, shotlist: Path) -> str | None:
+    """The song this folder already holds pictures for, when it is another one. Shot 1 of two songs has the same file name."""
+    for path in out_dir.glob("run-manifest*.json"):
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+            if old["generated_files"] and old["song_title"] != title and old["shotlist"] != str(shotlist):
+                return str(old["song_title"] or old["shotlist"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # no record, or one from before the title was written down
+    return None
 
 
 def _filename(prompt: dict) -> str:
@@ -355,9 +374,12 @@ def main(argv=None) -> int:
         completion_failures = 0
         saved, skipped, failed = [], [], []
         made_for = _made_for(out_dir)
+        other_song = _other_song(out_dir, shot_list.get("song_title"), shot_path)
+        if other_song:
+            failed.append({"shot": None, "error": f"this folder already holds pictures for {other_song}; choose another --output. No picture was ordered"})
         _keep_old_manifest(manifest_path)  # before any call: a run that is stopped must not leave an older success as the newest record
 
-        for pr in prompts:
+        for pr in [] if other_song else prompts:
             existing, asset_error = _existing_candidate(out_dir, pr)
             if asset_error:
                 failed.append({"shot": pr["shot"], "error": asset_error})
@@ -365,11 +387,18 @@ def main(argv=None) -> int:
                     continue  # Hold only this shot; retain legacy ambiguity stops.
                 break
             if existing is not None:
-                other = made_for.get(existing.name, str(pr["shot"]))
-                if unicodedata.normalize("NFC", other) != unicodedata.normalize("NFC", str(pr["shot"])):
+                other = made_for.get(existing.name)
+                if other is None and not _same(existing.stem.split("_", 1)[1], pr["shot"]):  # "A B" and "A/B" share a file name
+                    failed.append({"shot": pr["shot"], "error": f"{existing.name} needs a look: no record says which shot it was made for; no picture was ordered"})
+                    continue
+                if other is not None and not _same(other, pr["shot"]):
                     failed.append({"shot": pr["shot"], "error": f"{existing.name} was made for shot {other!r}; no picture was ordered"})
                     continue
                 skipped.append(pr["shot"])
+                continue
+            earlier = [name for name, shot in made_for.items() if _same(shot, pr["shot"]) and (out_dir / name).exists()]
+            if earlier:
+                failed.append({"shot": pr["shot"], "error": f"{earlier[0]} was already made for this shot under an older name; no picture was ordered"})
                 continue
             dest = out_dir / _filename(pr)
             intent_id = uuid.uuid4().hex
@@ -492,7 +521,7 @@ def main(argv=None) -> int:
         shared = _shared_report()
         manifest = {
             "generated": dt.datetime.now().isoformat(timespec="seconds"), "model": a.model,
-            "size": a.size, "quality": a.quality, "shotlist": str(shot_path),
+            "size": a.size, "quality": a.quality, "shotlist": str(shot_path), "song_title": shot_list.get("song_title"),
             "reference_images": len(refs), "monthly_cap_usd": a.monthly_cap,
             "api_calls": api_calls, "unpriced_api_calls": unpriced_api_calls,
             "ledger_completion_failures": completion_failures,

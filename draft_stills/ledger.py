@@ -182,8 +182,9 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
     latest = {key: entry for key, entry in latest.items() if entry[1].get("event") != "image_call_not_made"}
     current = [(index, row) for index, row, parsed in latest.values()
                if parsed.strftime("%Y-%m") == month]
+    today = dt.date.today().strftime("%Y-%m")  # later than today: written while the clock was wrong, and still open
     prior = [(index, row) for index, row, parsed in latest.values()
-             if parsed.strftime("%Y-%m") < month]
+             if parsed.strftime("%Y-%m") < month or parsed.strftime("%Y-%m") > max(month, today)]
     result["entries"] = len(current)
 
     # A completion row supersedes its intent; a leftover intent remains visible.
@@ -195,10 +196,9 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
         estimate = _estimate(row)
         cap = _positive(row.get("cap_charge_usd"))
         actual_known = _verified_actual(row, actual)
-        if cap is None and actual_known:
-            cap = float(actual)
-        if cap is None:
-            cap = _positive(estimate)
+        # Never below what it is known to have cost. A line without a charge counts at cost or reserve, whichever is higher.
+        known = [cap] if cap is not None else [_positive(estimate)]
+        cap = max((x for x in [*known, float(actual) if actual_known else None] if x is not None), default=None)
         if actual_known:
             result["actual_spend_usd"] += float(actual)
         else:
@@ -215,10 +215,9 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
         estimate = _estimate(row)
         cap = _positive(row.get("cap_charge_usd"))
         actual_known = _verified_actual(row, actual)
-        if cap is None and actual_known:
-            cap = float(actual)
-        if cap is None:
-            cap = _positive(estimate)
+        # Never below what it is known to have cost. A line without a charge counts at cost or reserve, whichever is higher.
+        known = [cap] if cap is not None else [_positive(estimate)]
+        cap = max((x for x in [*known, float(actual) if actual_known else None] if x is not None), default=None)
         if actual_known and cap is not None:
             continue
         result["prior_unresolved_entries"] += 1
@@ -374,8 +373,9 @@ def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> 
                 if row.get("program") == "draft-stills" and type(cost) in (int, float) and cost == 0:
                     keys = ("cap_charge_usd",)  # the first Draft Stills' $0.00 meant no price, not a free call
                 given = [row[key] for key in keys if row.get(key) is not None]
-                if not given and row.get("estimated_cost_usd") is not None:
-                    given = [row["estimated_cost_usd"]]
+                if row.get("estimated_cost_usd") is not None and (
+                        not given or row.get("program") == "draft-stills" and row.get("cap_charge_usd") is None):
+                    given.append(row["estimated_cost_usd"])
                 amounts = [_number(value) for value in given]
                 if not amounts or None in amounts:
                     raise ValueError("no usable cost")
@@ -428,11 +428,11 @@ def reserve_call(log_path: str | os.PathLike[str], row: dict, *, monthly_cap: fl
                 return "ledger reconciliation required; no call made"
             spent = current["cap_charge_usd"]
             # rounded: three times 0.10 is a hair over 0.30 in binary
-            if not round(spent + reserve, 9) <= monthly_cap:
+            if not round(spent + reserve, 12) <= monthly_cap:
                 return (f"monthly cap ${monthly_cap:.2f} would be exceeded "
                         f"(${spent:.6f} charged + ${reserve:.6f} reserve); no call made")
             cap, month = shared_cap(log_path), shared_month(log_path)
-            if not round(month + reserve, 9) <= cap:
+            if not round(month + reserve, 12) <= cap:
                 return (f"shared monthly cap ${cap:.2f} would be exceeded by all programs together "
                         f"(${month:.6f} counted + ${reserve:.6f} reserve); no call made")
             (append or append_ledger_row)(log_path, row)

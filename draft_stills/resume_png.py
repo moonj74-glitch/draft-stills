@@ -65,7 +65,9 @@ def readable_png(data: bytes) -> bool:
         elif kind == b"PLTE":
             if palette or started or header[3] in (0, 4) or not 0 < size <= 768 or size % 3:
                 return False
-            if header[3] == 3 and size // 3 > 1 << header[2]:
+            # shortcut: a palette with gaps is refused, because a pixel could ask for a colour that is not there.
+            # Read the pixels instead when a provider that is used sends such pictures.
+            if header[3] == 3 and size // 3 != 1 << header[2]:
                 return False
             palette = True
         elif kind == b"IDAT":
