@@ -15,6 +15,7 @@ import sys
 import socket
 import stat
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -146,8 +147,8 @@ def _temp_for(path: Path) -> Path:
 def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: Path | None = None) -> None:
     """Publish complete bytes in one step; never expose a partial destination or replace a file.
 
-    paid: when the whole picture is on disk but can't take its name, keep the .tmp copy and say so. Its ending
-    stops a later run from paying for this shot again unseen.
+    paid: when the picture can't be finished or can't take its name, keep what was written as .tmp and say so. Its
+    ending stops a later run from paying for this shot again unseen.
     """
     temp = temp or _temp_for(path)
     keep = False
@@ -156,9 +157,9 @@ def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: Path | No
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        keep = paid
         _move_new(temp, path)
     except OSError as exc:
+        keep = paid and temp.exists() and temp.stat().st_size > 0
         if keep:
             raise OSError(f"{exc}; the paid picture is kept as {temp.name}") from exc
         raise
@@ -167,14 +168,31 @@ def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: Path | No
             temp.unlink(missing_ok=True)
 
 
-def _write_manifest(path: Path, data: bytes) -> None:
-    """Write this run's record. An earlier run's record is kept beside it as run-manifest-1.json, -2 ..."""
+def _keep_old_manifest(path: Path) -> None:
+    """An earlier run's record is kept beside the new one as run-manifest-1.json, -2 ..."""
     if path.exists():
         number = 1
         while (kept := path.with_name(f"{path.stem}-{number}{path.suffix}")).exists():
             number += 1
         _move_new(path, kept)
+
+
+def _write_manifest(path: Path, data: bytes) -> None:
+    _keep_old_manifest(path)
     _exclusive_bytes(path, data, paid=False)
+
+
+def _made_for(out_dir: Path) -> dict:
+    """File name -> the shot it was made for, from the records of earlier runs."""
+    made = {}
+    for path in out_dir.glob("run-manifest*.json"):
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+            if len(old["generated_files"]) == len(old["saved"]):
+                made.update(zip(old["generated_files"], map(str, old["saved"])))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # no record: the name alone decides, as before
+    return made
 
 
 def _filename(prompt: dict) -> str:
@@ -222,7 +240,7 @@ def _existing_candidate(out_dir: Path, prompt: dict) -> tuple[Path | None, str |
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="draft-stills", description=__doc__)
+    p = argparse.ArgumentParser(prog="draft-stills", description=__doc__, allow_abbrev=False)  # only a whole --run may spend
     p.add_argument("--shotlist", required=True)
     p.add_argument("--output", required=True, help="NEW output folder for candidate stills")
     p.add_argument("--only", nargs="+", help="only these shot numbers")
@@ -336,6 +354,8 @@ def main(argv=None) -> int:
         unpriced_api_calls = 0
         completion_failures = 0
         saved, skipped, failed = [], [], []
+        made_for = _made_for(out_dir)
+        _keep_old_manifest(manifest_path)  # before any call: a run that is stopped must not leave an older success as the newest record
 
         for pr in prompts:
             existing, asset_error = _existing_candidate(out_dir, pr)
@@ -345,6 +365,10 @@ def main(argv=None) -> int:
                     continue  # Hold only this shot; retain legacy ambiguity stops.
                 break
             if existing is not None:
+                other = made_for.get(existing.name, str(pr["shot"]))
+                if unicodedata.normalize("NFC", other) != unicodedata.normalize("NFC", str(pr["shot"])):
+                    failed.append({"shot": pr["shot"], "error": f"{existing.name} was made for shot {other!r}; no picture was ordered"})
+                    continue
                 skipped.append(pr["shot"])
                 continue
             dest = out_dir / _filename(pr)

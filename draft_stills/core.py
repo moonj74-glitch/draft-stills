@@ -10,7 +10,10 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from pathlib import Path
+
+from .resume_png import readable_png
 
 SAFE_PROMPT_CHARS = re.compile(r"[^\w\s.,:;()'\"&/!?-]")
 
@@ -95,7 +98,7 @@ def image_prompts(shot_list: dict) -> list[dict]:
 
 
 def safe_filename(shot, index: int) -> str:
-    n = re.sub(r"[^\w-]+", "_", str(shot)).strip("_") or "shot"
+    n = re.sub(r"[^\w-]+", "_", unicodedata.normalize("NFC", str(shot))).strip("_") or "shot"
     return f"{index:03d}_{n}.png"
 
 
@@ -211,7 +214,7 @@ def picture_problem(data: bytes) -> str | None:
         length, kind = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8]
         at += 12 + length
         if kind == b"IEND" and at <= len(data):
-            return None
+            return None if readable_png(data) else "the picture is damaged"
     return "the picture is cut short"
 
 

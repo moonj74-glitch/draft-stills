@@ -427,11 +427,12 @@ def reserve_call(log_path: str | os.PathLike[str], row: dict, *, monthly_cap: fl
             if current["status"] != "ok":
                 return "ledger reconciliation required; no call made"
             spent = current["cap_charge_usd"]
-            if not spent + reserve <= monthly_cap:
+            # rounded: three times 0.10 is a hair over 0.30 in binary
+            if not round(spent + reserve, 9) <= monthly_cap:
                 return (f"monthly cap ${monthly_cap:.2f} would be exceeded "
                         f"(${spent:.6f} charged + ${reserve:.6f} reserve); no call made")
             cap, month = shared_cap(log_path), shared_month(log_path)
-            if not month + reserve <= cap:
+            if not round(month + reserve, 9) <= cap:
                 return (f"shared monthly cap ${cap:.2f} would be exceeded by all programs together "
                         f"(${month:.6f} counted + ${reserve:.6f} reserve); no call made")
             (append or append_ledger_row)(log_path, row)
