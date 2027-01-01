@@ -23,7 +23,7 @@ SHOTLIST = {
         ]
     }
 }
-PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADAgH/p9pTBQAAAABJRU5ErkJggg==")
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=")
 USAGE = {"input_tokens": 100, "output_tokens": 200, "total_tokens": 300}  # $0.0005 at test prices
 
 
@@ -136,7 +136,7 @@ def test_run_resumes_and_failed_call_logs_unknown_then_stops(tmp_path, home, cap
     shot = shot_file(tmp_path)
     out = tmp_path / "stills"
     out.mkdir()
-    (out / "001_1.png").write_bytes(b"already here")
+    (out / "001_1.png").write_bytes(PNG)
     calls = []
 
     def fake_api(prompt, key, size, refs=None, model=None, quality=None):
@@ -153,7 +153,7 @@ def test_run_resumes_and_failed_call_logs_unknown_then_stops(tmp_path, home, cap
     assert report["actual_spend_usd"] is None and report["verified_actual_spend_usd"] == 0.0
     assert report["estimated_spend_usd"] == 0.25
     assert report["cap_charge_usd"] == 0.25 and report["ledger_status_after"] == "RECONCILIATION_REQUIRED"
-    assert (out / "001_1.png").read_bytes() == b"already here"
+    assert (out / "001_1.png").read_bytes() == PNG
     ledger = month_ledger(home / "usage.jsonl")
     assert ledger["cap_charge_usd"] == 0.25 and ledger["unknown_actual_entries"] == 1
 

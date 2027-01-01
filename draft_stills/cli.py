@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import socket
+import stat
 import tempfile
 import urllib.error
 import urllib.request
@@ -20,6 +21,7 @@ import uuid
 from pathlib import Path
 
 import transcriber as t  # installed shared dependency: approved-path rules
+from .resume_png import MAX_BYTES, readable_png
 
 from .core import (DEFAULT_MODEL, DEFAULT_SIZE, GENERATIONS_URL, MIN_TRACKABLE_USD, PRICE_PER_MTOK, VALID_SIZES,
                    animation_handoff, build_edit_body, build_request_body, cost_from_usage, estimated_image_cost,
@@ -182,8 +184,21 @@ def _filename(prompt: dict) -> str:
 def _existing_candidate(out_dir: Path, prompt: dict) -> tuple[Path | None, str | None]:
     """Find safe stable/legacy names; ambiguity stops rather than misattributes or re-pays."""
     planned = out_dir / _filename(prompt)
-    if planned.exists():
-        return planned, None
+    try:
+        info = planned.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return planned, f"{planned.name} needs a look: could not check the file"
+    else:
+        try:
+            if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_BYTES:
+                with planned.open("rb") as picture:
+                    if readable_png(picture.read(MAX_BYTES + 1)):
+                        return planned, None
+        except OSError:
+            return planned, f"{planned.name} needs a look: could not read the file"
+        return planned, f"{planned.name} needs a look: could not verify a complete PNG"
     safe = safe_filename(prompt["shot"], 0)
     stem = safe.split("_", 1)[1][:-4]
     # A kill can leave a complete temp before the hard link. Never ignore it and
@@ -326,6 +341,8 @@ def main(argv=None) -> int:
             existing, asset_error = _existing_candidate(out_dir, pr)
             if asset_error:
                 failed.append({"shot": pr["shot"], "error": asset_error})
+                if existing == out_dir / _filename(pr):
+                    continue  # Hold only this shot; retain legacy ambiguity stops.
                 break
             if existing is not None:
                 skipped.append(pr["shot"])

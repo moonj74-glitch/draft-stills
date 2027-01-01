@@ -1,5 +1,7 @@
 """Bad input is refused before any call, and only whole pictures count. Every provider call is fake."""
 import json
+import zlib
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +15,47 @@ def calls(monkeypatch):
     monkeypatch.setenv(cli.KEY_ENV, "fake")
     monkeypatch.setattr(cli, "call_image_api", lambda prompt, *a: made.append(prompt) or (PNG, dict(USAGE)))
     return made
+
+
+def replace_chunk(data, start, payload):
+    end = start + 12 + int.from_bytes(data[start:start + 4], "big")
+    body = data[start + 4:start + 8] + payload
+    return (data[:start] + len(payload).to_bytes(4, "big") + body
+            + zlib.crc32(body).to_bytes(4, "big") + data[end:])
+
+
+@pytest.mark.parametrize("picture", [
+    b"", PNG[:-1], b"not a picture", PNG,
+    replace_chunk(PNG, 8, bytes(4) + PNG[20:29]),
+    replace_chunk(PNG, 8, PNG[16:20] + bytes(4) + PNG[24:29]),
+    replace_chunk(PNG, 33, b"broken"),
+    replace_chunk(PNG, 33, zlib.compress(bytes(4))),
+    PNG[:-1] + b"X",
+], ids=["empty", "cut-short", "text", "good", "zero-width", "zero-height",
+        "broken-stream", "short-row", "bad-crc"])
+def test_resume_picture(tmp_path, home, calls, monkeypatch, capsys, picture):
+    # Isolate resume from the Windows-only approved-path policy.
+    def approved(path, **kwargs):
+        assert Path(path).parent == tmp_path
+        return Path(path)
+
+    monkeypatch.setattr(cli.t, "approved", approved)
+    out = tmp_path / "out"
+    out.mkdir()
+    first = out / "001_1.png"
+    first.write_bytes(picture)
+    (out / "002_3.png").write_bytes(PNG)
+    rc = cli.main(paid_args(shot_file(tmp_path), out))
+    report = last_report(capsys)
+    assert calls == [] and report["api_calls"] == 0
+    assert first.read_bytes() == picture and not report["saved"]
+    if picture == PNG:
+        assert rc == 0 and report["skipped_existing"] == [1, 3]
+    else:
+        assert rc == 1 and report["skipped_existing"] == [3]
+        failure, = report["failed"]
+        assert failure["shot"] == 1 and first.name in failure["error"]
+        assert "needs a look" in failure["error"]
 
 
 def test_only_needs_a_number(tmp_path, home, calls):
