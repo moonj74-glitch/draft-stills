@@ -75,8 +75,13 @@ def _month_of(value: object) -> str | None:
 
 def _parse(text: str) -> object:
     """JSON, or ValueError. Text nested thousands deep makes the parser give up with a different error."""
+    def once(pairs: list) -> dict:  # two amounts under one name: nobody can tell which is right, and json keeps the last
+        if len({name for name, _ in pairs}) < len(pairs):
+            raise ValueError("a name is written twice")
+        return dict(pairs)
+
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=once)
     except RecursionError:
         raise ValueError("nested too deeply to read") from None
 
@@ -119,6 +124,30 @@ def _verified_actual(row: dict, actual: float | None) -> bool:
         pin, pout = price
     expected = (input_tokens * pin + output_tokens * pout) / 1_000_000
     return expected > 0 and math.isclose(float(actual), expected, rel_tol=1e-6, abs_tol=1e-12)
+
+
+def _highest(rows: list[dict]) -> tuple[float, bool]:
+    """(the most that any line of one call says it may have cost, whether the call counts at all), for Draft Stills' own lines.
+
+    The later line stands when it knows what the call cost. A line that does not know it never lowers what was set aside,
+    and neither does one that is hours older than the line before it. Only the line that says no picture was made takes
+    the amount back, and only when no other line says that the call ended differently.
+    """
+    top, before = 0.0, None
+    for row in rows:
+        if row.get("event") == "image_call_not_made":
+            continue
+        given = [_number(row.get("cost_usd")), _number(row.get("cap_charge_usd"))]
+        if row.get("cap_charge_usd") is not None:  # today's lines have both, and a charge is never below its reserve
+            given.append(_number(row.get("estimated_cost_usd")))
+        amount = max([x for x in given if x is not None], default=0.0)
+        when = _time(row.get("time"))
+        when = when.replace(tzinfo=None) if when else None
+        stale = bool(before and when and before - when > dt.timedelta(hours=2))  # more than a clock change
+        top = amount if _positive(row.get("cost_usd")) is not None and not stale else max(top, amount)
+        before = when if before is None or when and not stale else before
+    ended = {row.get("event") for row in rows} - {"image_call_intent"}
+    return top, rows[-1].get("event") != "image_call_not_made" or len(ended) > 1
 
 
 def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> dict:
@@ -173,22 +202,26 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
         parsed_rows.append((index, row, parsed))
 
     # Supersede intents across the whole log, then select the requested month.
-    latest: dict[tuple[str, object], tuple[int, dict, dt.datetime]] = {}
+    latest: dict[tuple[str, object], tuple[dict, str]] = {}
+    lines: dict[tuple[str, object], list[dict]] = {}
     for index, row, parsed in parsed_rows:
         intent = row.get("intent_id")
         key = ("intent", intent) if isinstance(intent, str) and intent.strip() else ("row", index)
-        latest[key] = (index, row, parsed)
+        when = parsed.strftime("%Y-%m")
+        if key in latest:  # a line with an older date does not move a call back into an earlier month
+            when = max(when, latest[key][1])
+        latest[key] = (row, when)
+        lines.setdefault(key, []).append(row)
+    most = {key: _highest(rows) for key, rows in lines.items()}
     # A call that made no picture cost nothing.
-    latest = {key: entry for key, entry in latest.items() if entry[1].get("event") != "image_call_not_made"}
-    current = [(index, row) for index, row, parsed in latest.values()
-               if parsed.strftime("%Y-%m") == month]
+    calls = [(most[key][0], row, when) for key, (row, when) in latest.items() if most[key][1]]
+    current = [(top, row) for top, row, when in calls if when == month]
     today = dt.date.today().strftime("%Y-%m")  # later than today: written while the clock was wrong, and still open
-    prior = [(index, row) for index, row, parsed in latest.values()
-             if parsed.strftime("%Y-%m") < month or parsed.strftime("%Y-%m") > max(month, today)]
+    prior = [(top, row) for top, row, when in calls if when < month or when > max(month, today)]
     result["entries"] = len(current)
 
     # A completion row supersedes its intent; a leftover intent remains visible.
-    for _, row in current:
+    for top, row in current:
         result["accounted_entries"] += 1
         if "cap_charge_usd" not in row:
             result["legacy_entries"] += 1
@@ -198,7 +231,7 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
         actual_known = _verified_actual(row, actual)
         # Never below what it is known to have cost. A line without a charge counts at cost or reserve, whichever is higher.
         known = [cap] if cap is not None else [_positive(estimate)]
-        cap = max((x for x in [*known, float(actual) if actual_known else None] if x is not None), default=None)
+        cap = max((x for x in [*known, _positive(top), float(actual) if actual_known else None] if x is not None), default=None)
         if actual_known:
             result["actual_spend_usd"] += float(actual)
         else:
@@ -210,14 +243,14 @@ def month_ledger(log_path: str | os.PathLike[str], month: str | None = None) -> 
         else:
             result["cap_charge_usd"] += cap
 
-    for _, row in prior:
+    for top, row in prior:
         actual = _number(row.get("cost_usd"))
         estimate = _estimate(row)
         cap = _positive(row.get("cap_charge_usd"))
         actual_known = _verified_actual(row, actual)
         # Never below what it is known to have cost. A line without a charge counts at cost or reserve, whichever is higher.
         known = [cap] if cap is not None else [_positive(estimate)]
-        cap = max((x for x in [*known, float(actual) if actual_known else None] if x is not None), default=None)
+        cap = max((x for x in [*known, _positive(top), float(actual) if actual_known else None] if x is not None), default=None)
         if actual_known and cap is not None:
             continue
         result["prior_unresolved_entries"] += 1
@@ -358,6 +391,7 @@ def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> 
     # takes no lock can for a moment count that call twice, never miss it. The check before a call holds the lock.
     held = _reserved_by_others(path, month)
     charges: dict[object, tuple[str, float]] = {}
+    own: dict[object, list[dict]] = {}
     try:
         log_text = _read_text_fail_closed(path)
     except FileNotFoundError:
@@ -388,7 +422,13 @@ def shared_month(log_path: str | os.PathLike[str], month: str | None = None) -> 
             intent = row.get("intent_id")
             # Only the program that made a call writes about it: the same id under another program is another call.
             key = (str(row.get("program") or "?"), intent) if isinstance(intent, str) and intent.strip() else index
-            charges[key] = (when, max(amounts))
+            usd = max(amounts)
+            if row.get("program") == "draft-stills":
+                own.setdefault(key, []).append(row)
+                top, counts = _highest(own[key])
+                usd = max(usd, top) if counts else usd
+                when = max(when, charges[key][0]) if key in charges else when
+            charges[key] = (when, usd)
     total = sum(usd for when, usd in charges.values() if when == month) + held
     if not math.isfinite(total):
         raise SharedLedgerError(f"{path.name} holds more than can be represented as a total, "

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -144,6 +145,11 @@ def _temp_for(path: Path) -> Path:
     return Path(name)
 
 
+def _ordered(temp: Path) -> Path:
+    """From now on a picture may have been paid for, so even an empty file stops a second order, whatever happens next."""
+    return temp.rename(temp.with_name(temp.name[:-4] + ".unusable.tmp"))
+
+
 def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: Path | None = None) -> None:
     """Publish complete bytes in one step; never expose a partial destination or replace a file.
 
@@ -158,10 +164,13 @@ def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: Path | No
             handle.flush()
             os.fsync(handle.fileno())
         _move_new(temp, path)
-    except OSError as exc:
+    except BaseException as exc:
         keep = paid and temp.exists()
+        if not isinstance(exc, OSError):  # Ctrl-C, or no memory left: keep what there is and let it stop the run
+            raise
         if keep and not temp.stat().st_size:  # not one byte could be written: the name alone must stop a second order
-            temp = temp.rename(temp.with_name(temp.name[:-4] + ".unusable.tmp"))
+            if not temp.name.endswith(".unusable.tmp"):
+                temp = _ordered(temp)
             raise OSError(f"{exc}; nothing of the paid picture could be saved. {temp.name} stops a second order") from exc
         if keep:
             raise OSError(f"{exc}; the paid picture is kept as {temp.name}") from exc
@@ -185,12 +194,53 @@ def _write_manifest(path: Path, data: bytes) -> None:
     _exclusive_bytes(path, data, paid=False)
 
 
+def _prompt_mark(prompt: dict) -> str:
+    return hashlib.sha256(prompt["prompt"].encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _write_plan(out_dir: Path, shotlist: Path, title: str | None, prompts: list) -> tuple[Path, list]:
+    """Before any call: which song, shots and descriptions the pictures of this run are for. It goes when the full record
+    is there. When that one can't be written, or the run is stopped, this one still says what the pictures are."""
+    rows = [{"file": _filename(pr), "shot": pr["shot"], "prompt_sha256": _prompt_mark(pr)}
+            for pr in prompts if not (out_dir / _filename(pr)).exists()]
+    path = out_dir / f"run-manifest-started-{uuid.uuid4().hex[:8]}.json"
+    data = json.dumps({
+        "generated": dt.datetime.now().isoformat(timespec="microseconds"), "state": "STARTED__NO_FULL_RECORD_YET",
+        "shotlist": str(shotlist), "song_title": title, "generated_files": [], "saved": [], "skipped_existing": [],
+        "failed": [], "ordered": rows}, indent=2).encode("utf-8")
+    with open(path, "xb") as handle:  # complete and on the disk before anything is ordered
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return path, rows
+
+
+def _rows(out_dir: Path, old: dict) -> list[dict]:
+    """What one record says was ordered, as far as it is really there."""
+    rows = old.get("ordered")
+    return [row for row in rows if isinstance(row, dict) and isinstance(row.get("file"), str) and "shot" in row
+            and (out_dir / row["file"]).exists()] if isinstance(rows, list) else []
+
+
+def _descriptions(out_dir: Path) -> dict:
+    """File name -> the mark of the description it was last ordered with. Records from before this was written have none."""
+    found = []
+    for path in out_dir.glob("run-manifest*.json"):
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+            found.append((str(old["generated"]), _rows(out_dir, old)))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return {row["file"]: row.get("prompt_sha256") for _, rows in sorted(found, key=lambda f: f[0]) for row in rows}
+
+
 def _made_for(out_dir: Path) -> dict:
     """File name -> the shot it was made for, from the records of earlier runs."""
     made = {}
     for path in out_dir.glob("run-manifest*.json"):
         try:
             old = json.loads(path.read_text(encoding="utf-8"))
+            made.update({row["file"]: str(row["shot"]) for row in _rows(out_dir, old)})
             if len(old["generated_files"]) == len(old["saved"]):
                 made.update(zip(old["generated_files"], map(str, old["saved"])))
         except (OSError, ValueError, KeyError, TypeError):
@@ -207,7 +257,7 @@ def _other_song(out_dir: Path, title: str | None, shotlist: Path) -> str | None:
     for path in out_dir.glob("run-manifest*.json"):
         try:
             old = json.loads(path.read_text(encoding="utf-8"))
-            if (old["generated_files"] or old["skipped_existing"]) and old["song_title"] != title and (
+            if (old["generated_files"] or old["skipped_existing"] or _rows(out_dir, old)) and old["song_title"] != title and (
                     old["song_title"] and title or old["shotlist"] != str(shotlist)):  # a title added later is no other song
                 return str(old["song_title"] or old["shotlist"])
         except (OSError, ValueError, KeyError, TypeError):
@@ -378,6 +428,11 @@ def main(argv=None) -> int:
         other_song = _other_song(out_dir, shot_list.get("song_title"), shot_path)
         if other_song:
             failed.append({"shot": None, "error": f"this folder already holds pictures for {other_song}; choose another --output. No picture was ordered"})
+        descriptions = _descriptions(out_dir)
+        try:
+            plan_path, ordered = _write_plan(out_dir, shot_path, shot_list.get("song_title"), [] if other_song else prompts)
+        except OSError as exc:
+            raise OSError(f"The folder can't keep a record of this run, so no picture was ordered: {exc}") from exc
         _keep_old_manifest(manifest_path)  # before any call: a run that is stopped must not leave an older success as the newest record
 
         for pr in [] if other_song else prompts:
@@ -394,6 +449,11 @@ def main(argv=None) -> int:
                     continue
                 if other is not None and not _same(other, pr["shot"]):
                     failed.append({"shot": pr["shot"], "error": f"{existing.name} was made for shot {other!r}; no picture was ordered"})
+                    continue
+                mark = descriptions.get(existing.name)
+                if mark and mark != _prompt_mark(pr):  # the list was renumbered, or the scene rewritten, since
+                    failed.append({"shot": pr["shot"], "error": f"{existing.name} was made from another description; use a new folder, or move "
+                                                                "it away to have a new one made. No picture was ordered"})
                     continue
                 skipped.append(pr["shot"])
                 continue
@@ -424,6 +484,10 @@ def main(argv=None) -> int:
                 failed.append({"shot": pr["shot"], "error": refused})
                 break
 
+            try:
+                temp = _ordered(temp)
+            except OSError:
+                pass  # the line in the spending record still stops the next run
             api_calls += 1
             run_estimated += reserve
             prompt = pr["prompt"]
@@ -521,7 +585,7 @@ def main(argv=None) -> int:
             closing_error = str(exc)
         shared = _shared_report()
         manifest = {
-            "generated": dt.datetime.now().isoformat(timespec="seconds"), "model": a.model,
+            "generated": dt.datetime.now().isoformat(timespec="microseconds"), "model": a.model,
             "size": a.size, "quality": a.quality, "shotlist": str(shot_path), "song_title": shot_list.get("song_title"),
             "reference_images": len(refs), "monthly_cap_usd": a.monthly_cap,
             "api_calls": api_calls, "unpriced_api_calls": unpriced_api_calls,
@@ -538,6 +602,7 @@ def main(argv=None) -> int:
             "ledger_closing_error": closing_error,
             "shared_month_closing_counted_usd": shared["shared_month_counted_usd"],
             "shared_month_closing_status": shared["shared_month_status"],
+            "ordered": [row for row in ordered if row["shot"] in saved],
             "generated_files": [_filename(pr) for pr in prompts if pr["shot"] in saved],
             "saved": saved, "skipped_existing": skipped, "failed": failed,
             "animation_handoff": animation_handoff(shot_list),
@@ -545,6 +610,10 @@ def main(argv=None) -> int:
             "note": "Candidates only; nothing is approved or used automatically.",
         }
         _write_manifest(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
+        try:
+            plan_path.unlink()  # the full record says all of it now
+        except OSError:
+            pass
         print(json.dumps({**manifest, "output": str(out_dir)}))
         return 0 if not failed else 1
 

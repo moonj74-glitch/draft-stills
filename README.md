@@ -39,6 +39,11 @@ a verified model price, a reconciled ledger, and his explicit yes for that exact
 Paths must be absolute local paths on `C:\` outside OneDrive. New output folders are the
 normal route; resume mode skips existing candidate images. Each run writes `run-manifest.json`; an earlier
 run's record is kept as `run-manifest-1.json`, `-2` and so on.
+Before the first order it writes `run-manifest-started-….json` with the song, the shots and a mark of each description,
+and removes it when the full record is there. So a stopped run, or a record that could not be written, never leaves a
+picture nobody can place. A picture whose shot now has another description is not used again: take a new folder, or move
+the picture away to have a new one made. From the order until the picture has its name, a file ending in
+`.unusable.tmp` stops a second order for that shot.
 
 Refused before anything is spent: a shot list that is damaged, or has a shot without a number or two shots with the
 same number; `--only` with no numbers or with one that has no still to make; and a `--reference` folder without
