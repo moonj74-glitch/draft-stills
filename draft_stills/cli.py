@@ -15,14 +15,15 @@ import re
 import sys
 import socket
 import stat
-import tempfile
 import unicodedata
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import transcriber as t  # installed shared dependency: approved-path rules
+from .own_file import OwnFile, remove_known
 from .resume_png import MAX_BYTES, readable_png
 
 from .core import (DEFAULT_MODEL, DEFAULT_SIZE, GENERATIONS_URL, MIN_TRACKABLE_USD, PRICE_PER_MTOK, VALID_SIZES,
@@ -34,7 +35,6 @@ from .ledger import (SharedLedgerError, append_ledger_row, month_ledger as read_
                      month_spend as ledger_month_spend, paid_ledger_lock, reserve_call, shared_cap,
                      shared_ledger_lock, shared_month)
 
-WINDOWS = os.name == "nt"
 KEY_ENV = "BACKGROUND_OPENAI_API_KEY"
 DEFAULT_MONTHLY_CAP = 20.0
 ESTIMATE_BASIS = "EXPLICIT_USER_CAP_RESERVE__NOT_PROVIDER_QUOTE__UPPER_BOUND_NOT_PROVEN"
@@ -129,28 +129,28 @@ def _shared_report() -> dict:
         return {"shared_month_counted_usd": None, "shared_monthly_cap_usd": None, "shared_month_status": str(exc)}
 
 
-def _move_new(source: Path, path: Path) -> None:
+def _move_new(source: Path | OwnFile, path: Path) -> None:
     """Give a finished file its name in one step, never replacing a file that is already there."""
-    if WINDOWS:
-        os.rename(source, path)  # refuses an existing name on Windows, and works where hard links are not allowed
+    if not isinstance(source, Path):
+        source.give(path)
     else:
-        os.link(source, path)  # rename would replace here; a link refuses
-        os.unlink(source)
+        with OwnFile.adopt(source) as own:
+            own.named = True  # if it can't move, it stays as it is
+            own.give(path)
 
 
-def _temp_for(path: Path) -> Path:
+def _temp_for(path: Path) -> OwnFile:
     """An empty file beside path for its bytes. Made before a paid call, so a folder that can't take it costs nothing."""
-    descriptor, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    os.close(descriptor)
-    return Path(name)
+    return OwnFile(path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp"))
 
 
-def _ordered(temp: Path) -> Path:
+def _ordered(temp: OwnFile) -> None:
     """From now on a picture may have been paid for, so even an empty file stops a second order, whatever happens next."""
-    return temp.rename(temp.with_name(temp.name[:-4] + ".unusable.tmp"))
+    if not temp.place.name.endswith(".unusable.tmp"):
+        temp.give(temp.place.with_name(temp.place.name[:-4] + ".unusable.tmp"))
 
 
-def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: Path | None = None) -> None:
+def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: OwnFile | None = None) -> None:
     """Publish complete bytes in one step; never expose a partial destination or replace a file.
 
     paid: when the picture can't be finished or can't take its name, keep what was written as .tmp and say so. Its
@@ -159,25 +159,29 @@ def _exclusive_bytes(path: Path, data: bytes, paid: bool = True, temp: Path | No
     temp = temp or _temp_for(path)
     keep = False
     try:
-        with open(temp, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        temp.write(data)
         _move_new(temp, path)
+        keep = True
     except BaseException as exc:
-        keep = paid and temp.exists()
+        keep = paid
+        if paid and not temp.there():  # someone put another file in its place: the picture gets a new one
+            temp.close()
+            temp = _temp_for(path)
+            _ordered(temp)
+            temp.write(data)
         if not isinstance(exc, OSError):  # Ctrl-C, or no memory left: keep what there is and let it stop the run
             raise
-        if keep and not temp.stat().st_size:  # not one byte could be written: the name alone must stop a second order
-            if not temp.name.endswith(".unusable.tmp"):
-                temp = _ordered(temp)
-            raise OSError(f"{exc}; nothing of the paid picture could be saved. {temp.name} stops a second order") from exc
+        if keep and not temp.size():  # not one byte could be written: the name alone must stop a second order
+            _ordered(temp)
+            raise OSError(f"{exc}; nothing of the paid picture could be saved. {temp.place.name} stops a second order") from exc
         if keep:
-            raise OSError(f"{exc}; the paid picture is kept as {temp.name}") from exc
+            raise OSError(f"{exc}; the paid picture is kept as {temp.place.name}") from exc
         raise
     finally:
         if not keep:
-            temp.unlink(missing_ok=True)
+            temp.drop()
+        else:
+            temp.close()
 
 
 def _keep_old_manifest(path: Path) -> None:
@@ -198,7 +202,7 @@ def _prompt_mark(prompt: dict) -> str:
     return hashlib.sha256(prompt["prompt"].encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _write_plan(out_dir: Path, shotlist: Path, title: str | None, prompts: list) -> tuple[Path, list]:
+def _write_plan(out_dir: Path, shotlist: Path, title: str | None, prompts: list) -> tuple[Callable[[], None], list]:
     """Before any call: which song, shots and descriptions the pictures of this run are for. It goes when the full record
     is there. When that one can't be written, or the run is stopped, this one still says what the pictures are."""
     rows = [{"file": _filename(pr), "shot": pr["shot"], "prompt_sha256": _prompt_mark(pr)}
@@ -208,11 +212,15 @@ def _write_plan(out_dir: Path, shotlist: Path, title: str | None, prompts: list)
         "generated": dt.datetime.now().isoformat(timespec="microseconds"), "state": "STARTED__NO_FULL_RECORD_YET",
         "shotlist": str(shotlist), "song_title": title, "generated_files": [], "saved": [], "skipped_existing": [],
         "failed": [], "ordered": rows}, indent=2).encode("utf-8")
-    with open(path, "xb") as handle:  # complete and on the disk before anything is ordered
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    return path, rows
+    plan = OwnFile(path)
+    try:
+        plan.write(data)  # complete and on the disk before anything is ordered
+    except BaseException:
+        plan.drop()
+        raise
+    known = os.fstat(plan.fd)
+    plan.close()  # others may read it while the pictures are made
+    return lambda: remove_known(path, known), rows
 
 
 def _rows(out_dir: Path, old: dict) -> list[dict]:
@@ -430,7 +438,7 @@ def main(argv=None) -> int:
             failed.append({"shot": None, "error": f"this folder already holds pictures for {other_song}; choose another --output. No picture was ordered"})
         descriptions = _descriptions(out_dir)
         try:
-            plan_path, ordered = _write_plan(out_dir, shot_path, shot_list.get("song_title"), [] if other_song else prompts)
+            remove_plan, ordered = _write_plan(out_dir, shot_path, shot_list.get("song_title"), [] if other_song else prompts)
         except OSError as exc:
             raise OSError(f"The folder can't keep a record of this run, so no picture was ordered: {exc}") from exc
         _keep_old_manifest(manifest_path)  # before any call: a run that is stopped must not leave an older success as the newest record
@@ -475,17 +483,17 @@ def main(argv=None) -> int:
                     cap_charge=reserve, refs=refs, event="image_call_intent",
                 ), monthly_cap=a.monthly_cap, append=append_ledger_row)
             except (OSError, ValueError) as exc:
-                temp.unlink(missing_ok=True)
+                temp.drop()
                 failed.append({"shot": pr["shot"], "intent_id": intent_id,
                                "error": f"could not fsync call intent; no API call: {_safe_error(exc, key)}"})
                 break
             if refused:
-                temp.unlink(missing_ok=True)
+                temp.drop()
                 failed.append({"shot": pr["shot"], "error": refused})
                 break
 
             try:
-                temp = _ordered(temp)
+                _ordered(temp)
             except OSError:
                 pass  # the line in the spending record still stops the next run
             api_calls += 1
@@ -497,7 +505,7 @@ def main(argv=None) -> int:
                 png, usage = call_image_api(prompt, key, a.size, refs, a.model, a.quality)
             except BaseException as exc:
                 try:
-                    temp.unlink(missing_ok=True)
+                    temp.drop()
                 except OSError:
                     pass  # held by another program; what the call cost is still written down below
                 if not isinstance(exc, Exception):  # Ctrl-C: the intent row already holds the possible charge
@@ -611,7 +619,7 @@ def main(argv=None) -> int:
         }
         _write_manifest(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
         try:
-            plan_path.unlink()  # the full record says all of it now
+            remove_plan()  # the full record says all of it now
         except OSError:
             pass
         print(json.dumps({**manifest, "output": str(out_dir)}))

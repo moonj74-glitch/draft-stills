@@ -355,35 +355,12 @@ def test_bad_time_is_flagged_not_silently_dropped(tmp_path):
     assert ledger["unknown_cap_entries"] == 1 and ledger["status"] == "RECONCILIATION_REQUIRED"
 
 
-@pytest.fixture(params=["windows", "elsewhere"])
-def system(request, monkeypatch, tmp_path_factory):
-    """Publish files the way each system does. Off Windows, a stand-in gives rename Windows' refusal to replace."""
-    windows = request.param == "windows"
-    monkeypatch.setattr(cli, "WINDOWS", windows)
-    if windows:
-        real = os.rename
-        def rename(source, path):
-            if Path(path).exists():
-                raise FileExistsError(183, "Cannot create a file when that file already exists")
-            real(source, path)
-        monkeypatch.setattr(cli.os, "rename", rename)
-        monkeypatch.setattr(cli.os, "link", lambda *args: (_ for _ in ()).throw(PermissionError(5, "Access is denied")))
-    elif os.name == "nt":
-        probe = tmp_path_factory.mktemp("links") / "a"
-        probe.write_bytes(b"x")
-        try:
-            os.link(probe, probe.with_name("b"))
-        except OSError:
-            pytest.skip("hard links are not allowed here, and Windows does not use them")
-    return "rename" if windows else "link"
-
-
-def test_a_picture_is_published_whole_and_alone(tmp_path, system):
+def test_a_picture_is_published_whole_and_alone(tmp_path):
     cli._exclusive_bytes(tmp_path / "candidate.png", b"whole")
     assert [(p.name, p.read_bytes()) for p in tmp_path.iterdir()] == [("candidate.png", b"whole")]
 
 
-def test_an_existing_picture_is_never_replaced(tmp_path, system):
+def test_an_existing_picture_is_never_replaced(tmp_path):
     dest = tmp_path / "candidate.png"
     dest.write_bytes(b"approved")
     with pytest.raises(FileExistsError):
@@ -391,15 +368,15 @@ def test_an_existing_picture_is_never_replaced(tmp_path, system):
     assert dest.read_bytes() == b"approved" and [p.name for p in tmp_path.iterdir()] == ["candidate.png"]
 
 
-def test_atomic_image_failure_leaves_no_partial_destination(tmp_path, monkeypatch, system):
+def test_atomic_image_failure_leaves_no_partial_destination(tmp_path, monkeypatch):
     dest = tmp_path / "candidate.png"
-    monkeypatch.setattr(cli.os, system, lambda *args: (_ for _ in ()).throw(OSError("synthetic failure")))
+    monkeypatch.setattr(cli, "_move_new", lambda *args: (_ for _ in ()).throw(OSError("synthetic failure")))
     with pytest.raises(OSError):
         cli._exclusive_bytes(dest, b"partial", paid=False)
     assert not dest.exists() and list(tmp_path.glob("*.tmp")) == []
 
 
-def test_replace_is_never_used(tmp_path, home, monkeypatch, system):
+def test_replace_is_never_used(tmp_path, home, monkeypatch):
     monkeypatch.setattr(cli.os, "replace", lambda *args: pytest.fail("os.replace overwrites"))
     monkeypatch.setenv(cli.KEY_ENV, "fake")
     monkeypatch.setattr(cli, "call_image_api", lambda *args: (PNG, USAGE))

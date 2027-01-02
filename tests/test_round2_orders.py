@@ -1,6 +1,5 @@
 """Synthetic orders only; reuse the original fake client and temporary ledger."""
 import json
-from pathlib import Path
 
 import pytest
 
@@ -11,15 +10,15 @@ from test_cli import paid_args
 
 def test_empty_write_blocks_reorder(order, monkeypatch):
     run, calls = order
-    real_open = open
+    real = cli.OwnFile.write
 
-    def full_disk(path, mode, *args, **kwargs):
-        if mode == "wb" and ".png." in Path(path).name:
+    def full_disk(self, data):
+        if ".png." in self.place.name:
             raise OSError("disk full before first byte")
-        return real_open(path, mode, *args, **kwargs)
+        real(self, data)
 
     with monkeypatch.context() as m:
-        m.setattr(cli, "open", full_disk, raising=False)
+        m.setattr(cli.OwnFile, "write", full_disk)
         assert run() == 1 and len(calls) == 1
     run()
     assert len(calls) == 1

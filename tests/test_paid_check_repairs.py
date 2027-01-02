@@ -22,9 +22,9 @@ def test_a_folder_that_cannot_take_the_picture_costs_nothing(tmp_path, home, key
     calls = []
     monkeypatch.setattr(cli, "call_image_api", lambda *a, **k: calls.append(1) or (PNG, USAGE))
 
-    def refuse(**_):
+    def refuse(*_):
         raise PermissionError("no room for this name")
-    monkeypatch.setattr(cli.tempfile, "mkstemp", refuse)
+    monkeypatch.setattr(cli, "_temp_for", refuse)
     try:
         cli.main(paid_args(shot_file(tmp_path), tmp_path / "out"))
     except (OSError, SystemExit):
@@ -90,17 +90,17 @@ def test_only_a_leftover_with_something_in_it_stops_a_shot(tmp_path, held, stops
 
 
 def test_a_held_leftover_does_not_hide_that_nothing_was_charged(tmp_path, home, key, monkeypatch, capsys):
-    from pathlib import Path
     shots, out = shot_file(tmp_path), tmp_path / "out"
-    real = Path.unlink
+    real = cli.OwnFile.drop
 
-    def held(self, **k):
-        if ".png." in self.name:
+    def held(self):
+        if ".png." in self.place.name:
+            self.close()
             raise PermissionError(13, "in use")
-        return real(self, **k)
+        real(self)
 
     def fail(*_a, **_k):
-        monkeypatch.setattr(Path, "unlink", held)
+        monkeypatch.setattr(cli.OwnFile, "drop", held)
         raise http(401)
     monkeypatch.setattr(cli, "call_image_api", fail)
     assert cli.main(paid_args(shots, out)) != 0
